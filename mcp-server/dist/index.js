@@ -153,7 +153,7 @@ function rowToFact(row) {
         tags: [],
         categories: row.category ? [String(row.category)] : [],
         scopes: { userId: null, agentId: null, appId: null, projectId: String(row.project_id ?? null) },
-        metadata: {},
+        metadata: row.metadata ?? {},
     };
 }
 function parseTemporalWindow(query, now = new Date()) {
@@ -293,260 +293,273 @@ export function consolidateFacts(facts) {
     };
 }
 /* ---------------- MCP server ---------------- */
-const server = new Server({ name: "hindsight-memory", version: "1.0.0" }, { capabilities: { tools: {} } });
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [
-        { name: "retain", description: "Store a memory fact", inputSchema: { type: "object", properties: { content: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, file_path: { type: "string", description: "Optional file path for structural code parsing" } }, required: ["content"] } },
-        { name: "recall", description: "Search memories using 4-arm retrieval. Supports natural language time queries (e.g., \"last week\", \"in 2023\").", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, limit: { type: "number" }, start_date: { type: "string", description: "Inclusive start date (ISO 8601) for temporal filtering" }, end_date: { type: "string", description: "Exclusive end date (ISO 8601) for temporal filtering" } }, required: ["query"] } },
-        { name: "list_banks", description: "List all memory banks", inputSchema: { type: "object", properties: {} } },
-        { name: "create_bank", description: "Create a new memory bank", inputSchema: { type: "object", properties: { name: { type: "string" }, background: { type: "string" } }, required: ["name"] } },
-        { name: "reflect", description: "Reflect on stored memories", inputSchema: { type: "object", properties: { bankId: { type: "string" }, limit: { type: "number" } } } },
-        { name: "context_pack", description: "Build 1500-token distilled context pack from facts", inputSchema: { type: "object", properties: { task: { type: "string" }, query: { type: "string" }, facts: { type: "string" } }, required: ["query", "facts"] } },
-        { name: "consolidate", description: "Merge related facts into evidence-grounded observations with proof counts and refinement history (refined, not overwritten).", inputSchema: { type: "object", properties: { bankId: { type: "string" }, dedupThreshold: { type: "number" } }, required: ["bankId"] } },
-        { name: "list_observations", description: "Read-only: Retrieve consolidated observations for a bank, including proof counts, evidence quotes, and refinement history.", inputSchema: { type: "object", properties: { bankId: { type: "string" }, topic: { type: "string" }, minProofCount: { type: "number" } }, required: ["bankId"] } },
-        { name: "decay", description: "Apply age-based confidence decay to old facts in a bank", inputSchema: { type: "object", properties: { bankId: { type: "string" }, staleDays: { type: "number" } }, required: ["bankId"] } },
-        { name: "get_last_project", description: "Get the most recently active project with session details", inputSchema: { type: "object", properties: {} } },
-        { name: "list_recent_projects", description: "List recently active projects ordered by last activity", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
-    ],
-}));
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
-    const a = (args ?? {});
-    try {
-        if (name === "retain") {
-            if (!pool)
-                return { content: [{ type: "text", text: "PostgreSQL not configured. Set APEX_DATABASE_URL." }] };
-            const factId = `fact-${Date.now()}`;
-            const tenantId = process.env.APEX_AUDIT_TENANT_ID ?? "sandbox-tenant";
-            const now = new Date().toISOString();
-            const speaker = (a.speaker ?? "user");
-            const rawContent = String(a.content ?? "");
-            // 1) PII / secret redaction before storage
-            const redacted = redactContentString(rawContent);
-            // 2) network classification → confidence
-            const network = classifyNetwork(redacted, speaker);
-            const confidence = network === "opinion" ? initialConfidence(redacted) : 0.6;
-            // 3) entity extraction (computed for future schema; not persisted until columns exist)
-            const _entities = extractEntities(redacted);
-            // 4) structural code parsing (optional, fail-safe)
-            let structuralNodes = [];
-            const filePath = String(a.file_path ?? "");
-            if (filePath.endsWith(".ts") || filePath.endsWith(".js")) {
+/**
+ * Builds a fresh MCP Server instance with all tool handlers registered.
+ * A new instance is created per HTTP transport connection because the MCP SDK
+ * Server can only be bound to one transport (calling connect() twice throws).
+ * The DB pool is shared module-wide (module-level `pool`).
+ */
+function createMcpServer() {
+    const s = new Server({ name: "hindsight-memory", version: "1.0.0" }, { capabilities: { tools: {} } });
+    s.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: [
+            { name: "retain", description: "Store a memory fact", inputSchema: { type: "object", properties: { content: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, file_path: { type: "string", description: "Optional file path for structural code parsing" } }, required: ["content"] } },
+            { name: "recall", description: "Search memories using 4-arm retrieval. Supports natural language time queries (e.g., \"last week\", \"in 2023\").", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, limit: { type: "number" }, start_date: { type: "string", description: "Inclusive start date (ISO 8601) for temporal filtering" }, end_date: { type: "string", description: "Exclusive end date (ISO 8601) for temporal filtering" } }, required: ["query"] } },
+            { name: "list_banks", description: "List all memory banks", inputSchema: { type: "object", properties: {} } },
+            { name: "create_bank", description: "Create a new memory bank", inputSchema: { type: "object", properties: { name: { type: "string" }, background: { type: "string" } }, required: ["name"] } },
+            { name: "reflect", description: "Reflect on stored memories", inputSchema: { type: "object", properties: { bankId: { type: "string" }, limit: { type: "number" } } } },
+            { name: "context_pack", description: "Build 1500-token distilled context pack from facts", inputSchema: { type: "object", properties: { task: { type: "string" }, query: { type: "string" }, facts: { type: "string" } }, required: ["query", "facts"] } },
+            { name: "consolidate", description: "Merge related facts into evidence-grounded observations with proof counts and refinement history (refined, not overwritten).", inputSchema: { type: "object", properties: { bankId: { type: "string" }, dedupThreshold: { type: "number" } }, required: ["bankId"] } },
+            { name: "list_observations", description: "Read-only: Retrieve consolidated observations for a bank, including proof counts, evidence quotes, and refinement history.", inputSchema: { type: "object", properties: { bankId: { type: "string" }, topic: { type: "string" }, minProofCount: { type: "number" } }, required: ["bankId"] } },
+            { name: "decay", description: "Apply age-based confidence decay to old facts in a bank", inputSchema: { type: "object", properties: { bankId: { type: "string" }, staleDays: { type: "number" } }, required: ["bankId"] } },
+            { name: "get_last_project", description: "Get the most recently active project with session details", inputSchema: { type: "object", properties: {} } },
+            { name: "list_recent_projects", description: "List recently active projects ordered by last activity", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
+        ],
+    }));
+    s.setRequestHandler(CallToolRequestSchema, async (request) => {
+        const { name, arguments: args } = request.params;
+        const a = (args ?? {});
+        try {
+            if (name === "retain") {
+                if (!pool)
+                    return { content: [{ type: "text", text: "PostgreSQL not configured. Set APEX_DATABASE_URL." }] };
+                const factId = `fact-${Date.now()}`;
+                const tenantId = process.env.APEX_AUDIT_TENANT_ID ?? "sandbox-tenant";
+                const now = new Date().toISOString();
+                const speaker = (a.speaker ?? "user");
+                const rawContent = String(a.content ?? "");
+                // 1) PII / secret redaction before storage
+                const redacted = redactContentString(rawContent);
+                // 2) network classification → confidence
+                const network = classifyNetwork(redacted, speaker);
+                const confidence = network === "opinion" ? initialConfidence(redacted) : 0.6;
+                // 3) entity extraction (computed for future schema; not persisted until columns exist)
+                const _entities = extractEntities(redacted);
+                // 4) structural code parsing (optional, fail-safe)
+                let structuralNodes = [];
+                const filePath = String(a.file_path ?? "");
+                if (filePath.endsWith(".ts") || filePath.endsWith(".js")) {
+                    try {
+                        const { parseCodeStructure } = await import("./ast-parser.js");
+                        const language = filePath.endsWith(".ts") ? "typescript" : "javascript";
+                        structuralNodes = parseCodeStructure(redacted, language);
+                    }
+                    catch {
+                        // tree-sitter not available — structural nodes stay empty
+                    }
+                }
+                const metadataPayload = JSON.stringify({ structural_nodes: structuralNodes });
+                await pool.query(`INSERT INTO facts (id, tenant_id, bank_id, revision, claim, confidence, created_at, project_id, metadata) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [factId, tenantId, a.bankId ?? "default", 1, redacted, confidence, now, null, metadataPayload]);
+                return { content: [{ type: "text", text: `Retained: ${factId} (network=${network}, confidence=${confidence.toFixed(2)}, entities=${_entities.join(",") || "none"}, structural_nodes=${structuralNodes.length})` }] };
+            }
+            if (name === "recall") {
+                if (!pool)
+                    return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+                const bankId = String(a.bankId ?? "default");
+                const limit = Math.max(1, Math.min(Number(a.limit ?? 10), 50));
+                const rawQuery = String(a.query ?? "");
+                // Resolve temporal bounds: explicit params first, then auto-detect from query text.
+                let startDate = a.start_date ? new Date(String(a.start_date)) : undefined;
+                let endDate = a.end_date ? new Date(String(a.end_date)) : undefined;
+                let temporalTrace = "none";
+                if (!startDate && !endDate) {
+                    const parsed = chrono.parse(rawQuery);
+                    if (parsed.length > 0) {
+                        const ref = parsed[0];
+                        startDate = ref.start.date();
+                        // chrono-node often leaves ref.end undefined for relative references
+                        // (e.g., "October", "yesterday", "last week"). Falling back to startDate
+                        // creates a zero-width window that never matches. Use start + 24h instead.
+                        endDate = ref.end ? ref.end.date() : new Date(startDate.getTime() + 86_400_000);
+                        temporalTrace = `auto-detected "${ref.text}" → ${startDate.toISOString()}..${endDate?.toISOString() ?? startDate.toISOString()}`;
+                    }
+                }
                 try {
-                    const { parseCodeStructure } = await import("./ast-parser.js");
-                    const language = filePath.endsWith(".ts") ? "typescript" : "javascript";
-                    structuralNodes = parseCodeStructure(redacted, language);
+                    let sql = `SELECT id, bank_id, claim, confidence, created_at, project_id, metadata FROM facts WHERE bank_id = $1`;
+                    const params = [bankId];
+                    let paramIdx = 2;
+                    if (startDate && !isNaN(startDate.getTime())) {
+                        sql += ` AND created_at >= $${paramIdx++}`;
+                        params.push(startDate.toISOString());
+                    }
+                    if (endDate && !isNaN(endDate.getTime())) {
+                        sql += ` AND created_at < $${paramIdx++}`;
+                        params.push(endDate.toISOString());
+                    }
+                    sql += ` ORDER BY created_at DESC LIMIT $${paramIdx++}`;
+                    params.push(limit);
+                    const result = await pool.query(sql, params);
+                    const facts = result.rows.map(rowToFact);
+                    if (facts.length === 0) {
+                        const traceMsg = temporalTrace === "none" ? "no facts in bank" : `${temporalTrace}; no facts matched`;
+                        return { content: [{ type: "text", text: JSON.stringify({ facts: [], trace: traceMsg, bankId }) }] };
+                    }
+                    const { facts: selected, trace } = hybridRecall(facts, rawQuery, limit);
+                    return { content: [{ type: "text", text: JSON.stringify({ facts: selected, trace: `${trace} · ${temporalTrace}`, bankId }) }] };
                 }
-                catch {
-                    // tree-sitter not available — structural nodes stay empty
-                }
-            }
-            await pool.query(`INSERT INTO facts (id, tenant_id, bank_id, revision, claim, confidence, created_at, project_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, [factId, tenantId, a.bankId ?? "default", 1, redacted, confidence, now, null]);
-            return { content: [{ type: "text", text: `Retained: ${factId} (network=${network}, confidence=${confidence.toFixed(2)}, entities=${_entities.join(",") || "none"}, structural_nodes=${structuralNodes.length})` }] };
-        }
-        if (name === "recall") {
-            if (!pool)
-                return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
-            const bankId = String(a.bankId ?? "default");
-            const limit = Math.max(1, Math.min(Number(a.limit ?? 10), 50));
-            const rawQuery = String(a.query ?? "");
-            // Resolve temporal bounds: explicit params first, then auto-detect from query text.
-            let startDate = a.start_date ? new Date(String(a.start_date)) : undefined;
-            let endDate = a.end_date ? new Date(String(a.end_date)) : undefined;
-            let temporalTrace = "none";
-            if (!startDate && !endDate) {
-                const parsed = chrono.parse(rawQuery);
-                if (parsed.length > 0) {
-                    const ref = parsed[0];
-                    startDate = ref.start.date();
-                    endDate = ref.end ? ref.end.date() : ref.start.date();
-                    temporalTrace = `auto-detected "${ref.text}" → ${startDate.toISOString()}..${endDate?.toISOString() ?? startDate.toISOString()}`;
+                catch (err) {
+                    // Fallback to simple SQL if hybrid fails
+                    const fallback = await pool.query(`SELECT claim as text, importance, category, entity FROM facts WHERE bank_id = $1 ORDER BY created_at DESC LIMIT $2`, [bankId, limit]);
+                    return { content: [{ type: "text", text: JSON.stringify({ facts: fallback.rows, trace: "fallback-sql", bankId }) }] };
                 }
             }
-            try {
-                let sql = `SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`;
-                const params = [bankId];
-                let paramIdx = 2;
-                if (startDate && !isNaN(startDate.getTime())) {
-                    sql += ` AND created_at >= $${paramIdx++}`;
-                    params.push(startDate.toISOString());
+            if (name === "list_banks") {
+                if (!pool)
+                    return { content: [{ type: "text", text: "[]" }] };
+                const result = await pool.query(`SELECT DISTINCT bank_id FROM facts`);
+                return { content: [{ type: "text", text: JSON.stringify(result.rows.map((r) => r.bank_id)) }] };
+            }
+            if (name === "create_bank") {
+                return { content: [{ type: "text", text: `Bank "${a.name ?? "default"}" ready.` }] };
+            }
+            if (name === "reflect") {
+                if (!pool)
+                    return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+                const bankId = String(a.bankId ?? "default");
+                const limit = Math.max(1, Math.min(Number(a.limit ?? 5), 50));
+                try {
+                    const result = await pool.query(`SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`, [bankId]);
+                    const facts = result.rows.map(rowToFact);
+                    const { facts: selected } = hybridRecall(facts, String(a.query ?? "reflect"), limit);
+                    const summary = selected.map((f) => f.text).join("; ");
+                    return { content: [{ type: "text", text: `Reflection over ${selected.length} facts: ${summary}` }] };
                 }
-                if (endDate && !isNaN(endDate.getTime())) {
-                    sql += ` AND created_at < $${paramIdx++}`;
-                    params.push(endDate.toISOString());
+                catch (err) {
+                    const fallback = await pool.query(`SELECT claim as text, importance, category, entity FROM facts WHERE bank_id = $1 ORDER BY created_at DESC LIMIT $2`, [bankId, limit]);
+                    const summary = fallback.rows.map((r) => r.text).join("; ");
+                    return { content: [{ type: "text", text: `Reflection over ${fallback.rows.length} facts: ${summary}` }] };
                 }
-                sql += ` ORDER BY created_at DESC LIMIT $${paramIdx++}`;
-                params.push(limit);
-                const result = await pool.query(sql, params);
-                const facts = result.rows.map(rowToFact);
-                if (facts.length === 0) {
-                    const traceMsg = temporalTrace === "none" ? "no facts in bank" : `${temporalTrace}; no facts matched`;
-                    return { content: [{ type: "text", text: JSON.stringify({ facts: [], trace: traceMsg, bankId }) }] };
+            }
+            if (name === "consolidate") {
+                if (!pool)
+                    return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+                const bankId = String(a.bankId ?? "default");
+                try {
+                    const result = await pool.query(`SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`, [bankId]);
+                    const facts = result.rows.map(rowToFact);
+                    if (facts.length === 0) {
+                        return { content: [{ type: "text", text: JSON.stringify({ observations_created: 0, observations_updated: 0, facts_merged: 0, bankId, observations: [], trace: "no facts" }) }] };
+                    }
+                    const consolidation = consolidateFacts(facts);
+                    return { content: [{ type: "text", text: JSON.stringify({ ...consolidation, bankId, trace: `grouped by entity into ${consolidation.observations.length} clusters` }) }] };
                 }
-                const { facts: selected, trace } = hybridRecall(facts, rawQuery, limit);
-                return { content: [{ type: "text", text: JSON.stringify({ facts: selected, trace: `${trace} · ${temporalTrace}`, bankId }) }] };
-            }
-            catch (err) {
-                // Fallback to simple SQL if hybrid fails
-                const fallback = await pool.query(`SELECT claim as text, importance, category, entity FROM facts WHERE bank_id = $1 ORDER BY created_at DESC LIMIT $2`, [bankId, limit]);
-                return { content: [{ type: "text", text: JSON.stringify({ facts: fallback.rows, trace: "fallback-sql", bankId }) }] };
-            }
-        }
-        if (name === "list_banks") {
-            if (!pool)
-                return { content: [{ type: "text", text: "[]" }] };
-            const result = await pool.query(`SELECT DISTINCT bank_id FROM facts`);
-            return { content: [{ type: "text", text: JSON.stringify(result.rows.map((r) => r.bank_id)) }] };
-        }
-        if (name === "create_bank") {
-            return { content: [{ type: "text", text: `Bank "${a.name ?? "default"}" ready.` }] };
-        }
-        if (name === "reflect") {
-            if (!pool)
-                return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
-            const bankId = String(a.bankId ?? "default");
-            const limit = Math.max(1, Math.min(Number(a.limit ?? 5), 50));
-            try {
-                const result = await pool.query(`SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`, [bankId]);
-                const facts = result.rows.map(rowToFact);
-                const { facts: selected } = hybridRecall(facts, String(a.query ?? "reflect"), limit);
-                const summary = selected.map((f) => f.text).join("; ");
-                return { content: [{ type: "text", text: `Reflection over ${selected.length} facts: ${summary}` }] };
-            }
-            catch (err) {
-                const fallback = await pool.query(`SELECT claim as text, importance, category, entity FROM facts WHERE bank_id = $1 ORDER BY created_at DESC LIMIT $2`, [bankId, limit]);
-                const summary = fallback.rows.map((r) => r.text).join("; ");
-                return { content: [{ type: "text", text: `Reflection over ${fallback.rows.length} facts: ${summary}` }] };
-            }
-        }
-        if (name === "consolidate") {
-            if (!pool)
-                return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
-            const bankId = String(a.bankId ?? "default");
-            try {
-                const result = await pool.query(`SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`, [bankId]);
-                const facts = result.rows.map(rowToFact);
-                if (facts.length === 0) {
-                    return { content: [{ type: "text", text: JSON.stringify({ observations_created: 0, observations_updated: 0, facts_merged: 0, bankId, observations: [], trace: "no facts" }) }] };
+                catch (err) {
+                    return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
                 }
-                const consolidation = consolidateFacts(facts);
-                return { content: [{ type: "text", text: JSON.stringify({ ...consolidation, bankId, trace: `grouped by entity into ${consolidation.observations.length} clusters` }) }] };
             }
-            catch (err) {
-                return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
-            }
-        }
-        if (name === "list_observations") {
-            if (!pool)
-                return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
-            const bankId = String(a.bankId ?? "default");
-            const topicFilter = a.topic ? String(a.topic).toLowerCase() : null;
-            const minProofCount = a.minProofCount != null ? Math.max(1, Number(a.minProofCount)) : null;
-            try {
-                const result = await pool.query(`SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`, [bankId]);
-                const facts = result.rows.map(rowToFact);
-                if (facts.length === 0) {
-                    return { content: [{ type: "text", text: JSON.stringify({ observations: [], total: 0, bankId, trace: "no facts" }) }] };
+            if (name === "list_observations") {
+                if (!pool)
+                    return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+                const bankId = String(a.bankId ?? "default");
+                const topicFilter = a.topic ? String(a.topic).toLowerCase() : null;
+                const minProofCount = a.minProofCount != null ? Math.max(1, Number(a.minProofCount)) : null;
+                try {
+                    const result = await pool.query(`SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`, [bankId]);
+                    const facts = result.rows.map(rowToFact);
+                    if (facts.length === 0) {
+                        return { content: [{ type: "text", text: JSON.stringify({ observations: [], total: 0, bankId, trace: "no facts" }) }] };
+                    }
+                    const consolidation = consolidateFacts(facts);
+                    let filtered = consolidation.observations;
+                    if (topicFilter) {
+                        filtered = filtered.filter((o) => o.topic.toLowerCase().includes(topicFilter));
+                    }
+                    if (minProofCount != null) {
+                        filtered = filtered.filter((o) => o.proof_count >= minProofCount);
+                    }
+                    filtered.sort((a, b) => b.proof_count - a.proof_count);
+                    return { content: [{ type: "text", text: JSON.stringify({ observations: filtered, total: filtered.length, bankId, trace: `read-only consolidation of ${facts.length} fact(s) into ${filtered.length} observation(s)` }) }] };
                 }
-                const consolidation = consolidateFacts(facts);
-                let filtered = consolidation.observations;
-                if (topicFilter) {
-                    filtered = filtered.filter((o) => o.topic.toLowerCase().includes(topicFilter));
+                catch (err) {
+                    return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
                 }
-                if (minProofCount != null) {
-                    filtered = filtered.filter((o) => o.proof_count >= minProofCount);
+            }
+            if (name === "decay") {
+                if (!pool)
+                    return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+                const bankId = String(a.bankId ?? "default");
+                const staleDays = Math.max(1, Number(a.staleDays ?? 30));
+                const now = new Date();
+                try {
+                    const result = await pool.query(`SELECT id, claim, confidence, created_at FROM facts WHERE bank_id = $1`, [bankId]);
+                    let decayed = 0;
+                    let archived = 0;
+                    for (const row of result.rows) {
+                        const created = new Date(row.created_at).getTime();
+                        const ageDays = (now.getTime() - created) / (24 * 3600 * 1000);
+                        if (ageDays < staleDays)
+                            continue;
+                        const factor = 1 / (1 + ageDays / 30);
+                        const nextConf = Math.max(0, Math.min(100, Math.round(row.confidence * factor * 100)));
+                        if (nextConf <= 10) {
+                            await pool.query(`DELETE FROM facts WHERE id = $1 AND bank_id = $2`, [row.id, bankId]);
+                            archived++;
+                        }
+                        else {
+                            await pool.query(`UPDATE facts SET confidence = $1 WHERE id = $2 AND bank_id = $3`, [nextConf / 100, row.id, bankId]);
+                            decayed++;
+                        }
+                    }
+                    return { content: [{ type: "text", text: JSON.stringify({ decayed, archived, bankId, staleDays, trace: `age threshold ${staleDays} days` }) }] };
                 }
-                filtered.sort((a, b) => b.proof_count - a.proof_count);
-                return { content: [{ type: "text", text: JSON.stringify({ observations: filtered, total: filtered.length, bankId, trace: `read-only consolidation of ${facts.length} fact(s) into ${filtered.length} observation(s)` }) }] };
+                catch (err) {
+                    return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+                }
             }
-            catch (err) {
-                return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
-            }
-        }
-        if (name === "decay") {
-            if (!pool)
-                return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
-            const bankId = String(a.bankId ?? "default");
-            const staleDays = Math.max(1, Number(a.staleDays ?? 30));
-            const now = new Date();
-            try {
-                const result = await pool.query(`SELECT id, claim, confidence, created_at FROM facts WHERE bank_id = $1`, [bankId]);
-                let decayed = 0;
-                let archived = 0;
-                for (const row of result.rows) {
-                    const created = new Date(row.created_at).getTime();
-                    const ageDays = (now.getTime() - created) / (24 * 3600 * 1000);
-                    if (ageDays < staleDays)
+            if (name === "context_pack") {
+                const raw = typeof a.facts === "string" ? JSON.parse(a.facts) : a.facts;
+                const facts = (Array.isArray(raw) ? raw : []).map((f, i) => ({
+                    entity: String(f.entity ?? "general"),
+                    category: f.category ?? "workflow",
+                    content: String(f.content ?? f.text ?? ""),
+                    confidence: Number(f.confidence ?? 0.6),
+                    importance: Number(f.importance ?? 50),
+                    occurrences: Number(f.occurrences ?? 1),
+                }));
+                const keywords = String(a.query ?? "").toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 1);
+                const scored = facts.map((f) => {
+                    const c = f.content.toLowerCase();
+                    let overlap = 0;
+                    for (const k of keywords)
+                        if (c.includes(k))
+                            overlap++;
+                    return { f, score: overlap * 3 + f.importance / 25 + f.confidence };
+                }).sort((x, y) => y.score - x.score).slice(0, 15);
+                let used = 0;
+                const packed = [];
+                for (const s of scored) {
+                    const t = Math.max(1, Math.ceil(s.f.content.length / 4));
+                    if (used + t > 1500)
                         continue;
-                    const factor = 1 / (1 + ageDays / 30);
-                    const nextConf = Math.max(0, Math.min(100, Math.round(row.confidence * factor * 100)));
-                    if (nextConf <= 10) {
-                        await pool.query(`DELETE FROM facts WHERE id = $1 AND bank_id = $2`, [row.id, bankId]);
-                        archived++;
-                    }
-                    else {
-                        await pool.query(`UPDATE facts SET confidence = $1 WHERE id = $2 AND bank_id = $3`, [nextConf / 100, row.id, bankId]);
-                        decayed++;
-                    }
+                    packed.push(s.f);
+                    used += t;
                 }
-                return { content: [{ type: "text", text: JSON.stringify({ decayed, archived, bankId, staleDays, trace: `age threshold ${staleDays} days` }) }] };
+                return { content: [{ type: "text", text: JSON.stringify({ task: a.task ?? a.query, facts: packed, tokensUsed: used }) }] };
             }
-            catch (err) {
-                return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+            if (name === "get_last_project") {
+                if (!pool)
+                    return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+                const result = await pool.query(`SELECT session_id, bank_id, cwd, project_name, last_activity_at, message_count FROM sessions WHERE tenant_id = 'sandbox-tenant' ORDER BY last_activity_at DESC LIMIT 1`);
+                if (result.rows.length === 0)
+                    return { content: [{ type: "text", text: JSON.stringify({ project: null }) }] };
+                const session = result.rows[0];
+                const factsResult = await pool.query(`SELECT entity, category, claim, importance FROM facts WHERE bank_id = $1 ORDER BY importance DESC LIMIT 5`, [session.bank_id]);
+                return { content: [{ type: "text", text: JSON.stringify({ project: session.project_name, cwd: session.cwd, lastActivity: session.last_activity_at, messageCount: session.message_count, topFacts: factsResult.rows }) }] };
             }
-        }
-        if (name === "context_pack") {
-            const raw = typeof a.facts === "string" ? JSON.parse(a.facts) : a.facts;
-            const facts = (Array.isArray(raw) ? raw : []).map((f, i) => ({
-                entity: String(f.entity ?? "general"),
-                category: f.category ?? "workflow",
-                content: String(f.content ?? f.text ?? ""),
-                confidence: Number(f.confidence ?? 0.6),
-                importance: Number(f.importance ?? 50),
-                occurrences: Number(f.occurrences ?? 1),
-            }));
-            const keywords = String(a.query ?? "").toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 1);
-            const scored = facts.map((f) => {
-                const c = f.content.toLowerCase();
-                let overlap = 0;
-                for (const k of keywords)
-                    if (c.includes(k))
-                        overlap++;
-                return { f, score: overlap * 3 + f.importance / 25 + f.confidence };
-            }).sort((x, y) => y.score - x.score).slice(0, 15);
-            let used = 0;
-            const packed = [];
-            for (const s of scored) {
-                const t = Math.max(1, Math.ceil(s.f.content.length / 4));
-                if (used + t > 1500)
-                    continue;
-                packed.push(s.f);
-                used += t;
+            if (name === "list_recent_projects") {
+                if (!pool)
+                    return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+                const result = await pool.query(`SELECT DISTINCT ON (cwd) cwd, project_name, last_activity_at, bank_id FROM sessions WHERE tenant_id = 'sandbox-tenant' ORDER BY cwd, last_activity_at DESC LIMIT $1`, [a.limit ?? 10]);
+                return { content: [{ type: "text", text: JSON.stringify(result.rows) }] };
             }
-            return { content: [{ type: "text", text: JSON.stringify({ task: a.task ?? a.query, facts: packed, tokensUsed: used }) }] };
+            return { content: [{ type: "text", text: `Unknown tool: ${name}` }] };
         }
-        if (name === "get_last_project") {
-            if (!pool)
-                return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
-            const result = await pool.query(`SELECT session_id, bank_id, cwd, project_name, last_activity_at, message_count FROM sessions WHERE tenant_id = 'sandbox-tenant' ORDER BY last_activity_at DESC LIMIT 1`);
-            if (result.rows.length === 0)
-                return { content: [{ type: "text", text: JSON.stringify({ project: null }) }] };
-            const session = result.rows[0];
-            const factsResult = await pool.query(`SELECT entity, category, claim, importance FROM facts WHERE bank_id = $1 ORDER BY importance DESC LIMIT 5`, [session.bank_id]);
-            return { content: [{ type: "text", text: JSON.stringify({ project: session.project_name, cwd: session.cwd, lastActivity: session.last_activity_at, messageCount: session.message_count, topFacts: factsResult.rows }) }] };
+        catch (err) {
+            return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
         }
-        if (name === "list_recent_projects") {
-            if (!pool)
-                return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
-            const result = await pool.query(`SELECT DISTINCT ON (cwd) cwd, project_name, last_activity_at, bank_id FROM sessions WHERE tenant_id = 'sandbox-tenant' ORDER BY cwd, last_activity_at DESC LIMIT $1`, [a.limit ?? 10]);
-            return { content: [{ type: "text", text: JSON.stringify(result.rows) }] };
-        }
-        return { content: [{ type: "text", text: `Unknown tool: ${name}` }] };
-    }
-    catch (err) {
-        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
-    }
-});
+    });
+    return s;
+}
 const TRANSPORT = process.env.MCP_TRANSPORT ?? "stdio";
 const HTTP_PORT = parseInt(process.env.MCP_HTTP_PORT ?? "4319", 10);
 if (TRANSPORT === "http") {
@@ -564,10 +577,11 @@ if (TRANSPORT === "http") {
             res.end();
             return;
         }
-        const transport = new StreamableHTTPServerTransport({
-            sessionIdGenerator: () => `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        });
-        await server.connect(transport);
+        // Stateless: a fresh Server+transport per request. The MCP SDK Server can only
+        // bind to one transport (connect() twice throws), so we create both per request.
+        const transport = new StreamableHTTPServerTransport({});
+        const requestServer = createMcpServer();
+        await requestServer.connect(transport);
         let body = "";
         req.on("data", (chunk) => (body += chunk));
         req.on("end", async () => {
@@ -586,6 +600,6 @@ if (TRANSPORT === "http") {
 }
 else {
     const stdio = new StdioServerTransport();
-    await server.connect(stdio);
+    await createMcpServer().connect(stdio);
     console.log("[MCP] stdio transport ready");
 }

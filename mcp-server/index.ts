@@ -181,7 +181,7 @@ function rowToFact(row: any): Fact {
     tags: [],
     categories: row.category ? [String(row.category)] : [],
     scopes: { userId: null, agentId: null, appId: null, projectId: String(row.project_id ?? null) },
-    metadata: {},
+    metadata: (row.metadata as Record<string, string>) ?? {},
   };
 }
 
@@ -339,28 +339,35 @@ export function consolidateFacts(facts: Fact[]): ConsolidationResult {
 
 /* ---------------- MCP server ---------------- */
 
-const server = new Server(
-  { name: "hindsight-memory", version: "1.0.0" },
-  { capabilities: { tools: {} } }
-);
+/**
+ * Builds a fresh MCP Server instance with all tool handlers registered.
+ * A new instance is created per HTTP transport connection because the MCP SDK
+ * Server can only be bound to one transport (calling connect() twice throws).
+ * The DB pool is shared module-wide (module-level `pool`).
+ */
+function createMcpServer(): Server {
+  const s = new Server(
+    { name: "hindsight-memory", version: "1.0.0" },
+    { capabilities: { tools: {} } }
+  );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: [
-    { name: "retain", description: "Store a memory fact", inputSchema: { type: "object", properties: { content: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, file_path: { type: "string", description: "Optional file path for structural code parsing" } }, required: ["content"] } },
-    { name: "recall", description: "Search memories using 4-arm retrieval. Supports natural language time queries (e.g., \"last week\", \"in 2023\").", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, limit: { type: "number" }, start_date: { type: "string", description: "Inclusive start date (ISO 8601) for temporal filtering" }, end_date: { type: "string", description: "Exclusive end date (ISO 8601) for temporal filtering" } }, required: ["query"] } },
-    { name: "list_banks", description: "List all memory banks", inputSchema: { type: "object", properties: {} } },
-    { name: "create_bank", description: "Create a new memory bank", inputSchema: { type: "object", properties: { name: { type: "string" }, background: { type: "string" } }, required: ["name"] } },
-    { name: "reflect", description: "Reflect on stored memories", inputSchema: { type: "object", properties: { bankId: { type: "string" }, limit: { type: "number" } } } },
-    { name: "context_pack", description: "Build 1500-token distilled context pack from facts", inputSchema: { type: "object", properties: { task: { type: "string" }, query: { type: "string" }, facts: { type: "string" } }, required: ["query", "facts"] } },
-    { name: "consolidate", description: "Merge related facts into evidence-grounded observations with proof counts and refinement history (refined, not overwritten).", inputSchema: { type: "object", properties: { bankId: { type: "string" }, dedupThreshold: { type: "number" } }, required: ["bankId"] } },
-    { name: "list_observations", description: "Read-only: Retrieve consolidated observations for a bank, including proof counts, evidence quotes, and refinement history.", inputSchema: { type: "object", properties: { bankId: { type: "string" }, topic: { type: "string" }, minProofCount: { type: "number" } }, required: ["bankId"] } },
-    { name: "decay", description: "Apply age-based confidence decay to old facts in a bank", inputSchema: { type: "object", properties: { bankId: { type: "string" }, staleDays: { type: "number" } }, required: ["bankId"] } },
-    { name: "get_last_project", description: "Get the most recently active project with session details", inputSchema: { type: "object", properties: {} } },
-    { name: "list_recent_projects", description: "List recently active projects ordered by last activity", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
-  ],
-}));
+  s.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: [
+      { name: "retain", description: "Store a memory fact", inputSchema: { type: "object", properties: { content: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, file_path: { type: "string", description: "Optional file path for structural code parsing" } }, required: ["content"] } },
+      { name: "recall", description: "Search memories using 4-arm retrieval. Supports natural language time queries (e.g., \"last week\", \"in 2023\").", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, limit: { type: "number" }, start_date: { type: "string", description: "Inclusive start date (ISO 8601) for temporal filtering" }, end_date: { type: "string", description: "Exclusive end date (ISO 8601) for temporal filtering" } }, required: ["query"] } },
+      { name: "list_banks", description: "List all memory banks", inputSchema: { type: "object", properties: {} } },
+      { name: "create_bank", description: "Create a new memory bank", inputSchema: { type: "object", properties: { name: { type: "string" }, background: { type: "string" } }, required: ["name"] } },
+      { name: "reflect", description: "Reflect on stored memories", inputSchema: { type: "object", properties: { bankId: { type: "string" }, limit: { type: "number" } } } },
+      { name: "context_pack", description: "Build 1500-token distilled context pack from facts", inputSchema: { type: "object", properties: { task: { type: "string" }, query: { type: "string" }, facts: { type: "string" } }, required: ["query", "facts"] } },
+      { name: "consolidate", description: "Merge related facts into evidence-grounded observations with proof counts and refinement history (refined, not overwritten).", inputSchema: { type: "object", properties: { bankId: { type: "string" }, dedupThreshold: { type: "number" } }, required: ["bankId"] } },
+      { name: "list_observations", description: "Read-only: Retrieve consolidated observations for a bank, including proof counts, evidence quotes, and refinement history.", inputSchema: { type: "object", properties: { bankId: { type: "string" }, topic: { type: "string" }, minProofCount: { type: "number" } }, required: ["bankId"] } },
+      { name: "decay", description: "Apply age-based confidence decay to old facts in a bank", inputSchema: { type: "object", properties: { bankId: { type: "string" }, staleDays: { type: "number" } }, required: ["bankId"] } },
+      { name: "get_last_project", description: "Get the most recently active project with session details", inputSchema: { type: "object", properties: {} } },
+      { name: "list_recent_projects", description: "List recently active projects ordered by last activity", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
+    ],
+  }));
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  s.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
   const a = (args ?? {}) as Record<string, unknown>;
   try {
@@ -390,9 +397,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           // tree-sitter not available — structural nodes stay empty
         }
       }
+      const metadataPayload = JSON.stringify({ structural_nodes: structuralNodes });
       await pool.query(
-        `INSERT INTO facts (id, tenant_id, bank_id, revision, claim, confidence, created_at, project_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [factId, tenantId, a.bankId ?? "default", 1, redacted, confidence, now, null]
+        `INSERT INTO facts (id, tenant_id, bank_id, revision, claim, confidence, created_at, project_id, metadata) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [factId, tenantId, a.bankId ?? "default", 1, redacted, confidence, now, null, metadataPayload]
       );
       return { content: [{ type: "text", text: `Retained: ${factId} (network=${network}, confidence=${confidence.toFixed(2)}, entities=${_entities.join(",") || "none"}, structural_nodes=${structuralNodes.length})` }] };
     }
@@ -410,12 +418,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (parsed.length > 0) {
           const ref = parsed[0];
           startDate = ref.start.date();
-          endDate = ref.end ? ref.end.date() : ref.start.date();
+          // chrono-node often leaves ref.end undefined for relative references
+          // (e.g., "October", "yesterday", "last week"). Falling back to startDate
+          // creates a zero-width window that never matches. Use start + 24h instead.
+          endDate = ref.end ? ref.end.date() : new Date(startDate.getTime() + 86_400_000);
           temporalTrace = `auto-detected "${ref.text}" → ${startDate.toISOString()}..${endDate?.toISOString() ?? startDate.toISOString()}`;
         }
       }
       try {
-        let sql = `SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`;
+        let sql = `SELECT id, bank_id, claim, confidence, created_at, project_id, metadata FROM facts WHERE bank_id = $1`;
         const params: any[] = [bankId];
         let paramIdx = 2;
         if (startDate && !isNaN(startDate.getTime())) {
@@ -605,6 +616,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
   }
 });
+  return s;
+}
 
 const TRANSPORT = process.env.MCP_TRANSPORT ?? "stdio";
 const HTTP_PORT = parseInt(process.env.MCP_HTTP_PORT ?? "4319", 10);
@@ -626,10 +639,11 @@ if (TRANSPORT === "http") {
       return;
     }
 
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    });
-    await server.connect(transport);
+    // Stateless: a fresh Server+transport per request. The MCP SDK Server can only
+    // bind to one transport (connect() twice throws), so we create both per request.
+    const transport = new StreamableHTTPServerTransport({});
+    const requestServer = createMcpServer();
+    await requestServer.connect(transport);
 
     let body = "";
     req.on("data", (chunk) => (body += chunk));
@@ -648,6 +662,6 @@ if (TRANSPORT === "http") {
   });
 } else {
   const stdio = new StdioServerTransport();
-  await server.connect(stdio);
+  await createMcpServer().connect(stdio);
   console.log("[MCP] stdio transport ready");
 }
