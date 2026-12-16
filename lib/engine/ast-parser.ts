@@ -1,0 +1,83 @@
+/**
+ * lib/engine/ast-parser.ts
+ * Extracts structural metadata (functions, imports) from code files.
+ * Fails safely if tree-sitter native bindings are missing or fail to compile.
+ */
+
+let Parser: any;
+let TypeScript: any;
+let JavaScript: any;
+
+try {
+  Parser = require("tree-sitter");
+  TypeScript = require("tree-sitter-typescript").typescript;
+  JavaScript = require("tree-sitter-javascript").javascript;
+} catch (e) {
+  // tree-sitter native bindings not available — code ingestion stays text-only
+  Parser = undefined;
+  TypeScript = undefined;
+  JavaScript = undefined;
+}
+
+export interface StructuralNode {
+  type: "function" | "class" | "import" | "variable";
+  name: string;
+  line: number;
+}
+
+function getLanguage(language: "typescript" | "javascript"): any {
+  return language === "javascript" ? JavaScript : TypeScript;
+}
+
+export function parseCodeStructure(
+  code: string,
+  language: "typescript" | "javascript" = "typescript"
+): StructuralNode[] {
+  if (!Parser || !getLanguage(language)) return [];
+
+  try {
+    const parser = new Parser();
+    parser.setLanguage(getLanguage(language));
+    const tree = parser.parse(code);
+    const nodes: StructuralNode[] = [];
+
+    const traverse = (node: any) => {
+      if (node.type === "function_declaration" || node.type === "method_definition") {
+        const nameNode = node.childForFieldName("name");
+        if (nameNode) {
+          nodes.push({ type: "function", name: nameNode.text, line: node.startPosition.row });
+        }
+      }
+      if (node.type === "import_statement") {
+        const parts = node.text.split(/\s+/);
+        nodes.push({ type: "import", name: parts[1] ?? "unknown", line: node.startPosition.row });
+      }
+      if (node.type === "class_declaration") {
+        const nameNode = node.childForFieldName("name");
+        if (nameNode) {
+          nodes.push({ type: "class", name: nameNode.text, line: node.startPosition.row });
+        }
+      }
+      if (node.type === "lexical_declaration") {
+        // const/let variable declarations
+        for (let i = 0; i < node.childCount; i++) {
+          const child = node.child(i);
+          if (child.type === "variable_declarator") {
+            const nameNode = child.childForFieldName("name");
+            if (nameNode) {
+              nodes.push({ type: "variable", name: nameNode.text, line: child.startPosition.row });
+            }
+          }
+        }
+      }
+      for (let i = 0; i < node.childCount; i++) {
+        traverse(node.child(i));
+      }
+    };
+
+    traverse(tree.rootNode);
+    return nodes;
+  } catch (e) {
+    return [];
+  }
+}

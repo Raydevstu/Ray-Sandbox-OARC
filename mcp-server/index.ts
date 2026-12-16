@@ -4,6 +4,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Pool } from "pg";
 import { createServer } from "http";
+import * as chrono from "chrono-node";
 
 const pool = process.env.APEX_DATABASE_URL ? new Pool({ connectionString: process.env.APEX_DATABASE_URL }) : null;
 
@@ -345,8 +346,8 @@ const server = new Server(
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
-    { name: "retain", description: "Store a memory fact", inputSchema: { type: "object", properties: { content: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" } }, required: ["content"] } },
-    { name: "recall", description: "Search memories (hybrid: semantic + BM25 + temporal + entity)", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, limit: { type: "number" } }, required: ["query"] } },
+    { name: "retain", description: "Store a memory fact", inputSchema: { type: "object", properties: { content: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, file_path: { type: "string", description: "Optional file path for structural code parsing" } }, required: ["content"] } },
+    { name: "recall", description: "Search memories using 4-arm retrieval. Supports natural language time queries (e.g., \"last week\", \"in 2023\").", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, limit: { type: "number" }, start_date: { type: "string", description: "Inclusive start date (ISO 8601) for temporal filtering" }, end_date: { type: "string", description: "Exclusive end date (ISO 8601) for temporal filtering" } }, required: ["query"] } },
     { name: "list_banks", description: "List all memory banks", inputSchema: { type: "object", properties: {} } },
     { name: "create_bank", description: "Create a new memory bank", inputSchema: { type: "object", properties: { name: { type: "string" }, background: { type: "string" } }, required: ["name"] } },
     { name: "reflect", description: "Reflect on stored memories", inputSchema: { type: "object", properties: { bankId: { type: "string" }, limit: { type: "number" } } } },
@@ -377,27 +378,64 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const confidence = network === "opinion" ? initialConfidence(redacted) : 0.6;
       // 3) entity extraction (computed for future schema; not persisted until columns exist)
       const _entities = extractEntities(redacted);
+      // 4) structural code parsing (optional, fail-safe)
+      let structuralNodes: any[] = [];
+      const filePath = String(a.file_path ?? "");
+      if (filePath.endsWith(".ts") || filePath.endsWith(".js")) {
+        try {
+          const { parseCodeStructure } = await import("./ast-parser.js");
+          const language = filePath.endsWith(".ts") ? "typescript" : "javascript";
+          structuralNodes = parseCodeStructure(redacted, language);
+        } catch {
+          // tree-sitter not available — structural nodes stay empty
+        }
+      }
       await pool.query(
         `INSERT INTO facts (id, tenant_id, bank_id, revision, claim, confidence, created_at, project_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
         [factId, tenantId, a.bankId ?? "default", 1, redacted, confidence, now, null]
       );
-      return { content: [{ type: "text", text: `Retained: ${factId} (network=${network}, confidence=${confidence.toFixed(2)}, entities=${_entities.join(",") || "none"})` }] };
+      return { content: [{ type: "text", text: `Retained: ${factId} (network=${network}, confidence=${confidence.toFixed(2)}, entities=${_entities.join(",") || "none"}, structural_nodes=${structuralNodes.length})` }] };
     }
     if (name === "recall") {
       if (!pool) return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
       const bankId = String(a.bankId ?? "default");
       const limit = Math.max(1, Math.min(Number(a.limit ?? 10), 50));
+      const rawQuery = String(a.query ?? "");
+      // Resolve temporal bounds: explicit params first, then auto-detect from query text.
+      let startDate = a.start_date ? new Date(String(a.start_date)) : undefined;
+      let endDate = a.end_date ? new Date(String(a.end_date)) : undefined;
+      let temporalTrace = "none";
+      if (!startDate && !endDate) {
+        const parsed = chrono.parse(rawQuery);
+        if (parsed.length > 0) {
+          const ref = parsed[0];
+          startDate = ref.start.date();
+          endDate = ref.end ? ref.end.date() : ref.start.date();
+          temporalTrace = `auto-detected "${ref.text}" → ${startDate.toISOString()}..${endDate?.toISOString() ?? startDate.toISOString()}`;
+        }
+      }
       try {
-        const result = await pool.query(
-          `SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`,
-          [bankId]
-        );
+        let sql = `SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`;
+        const params: any[] = [bankId];
+        let paramIdx = 2;
+        if (startDate && !isNaN(startDate.getTime())) {
+          sql += ` AND created_at >= $${paramIdx++}`;
+          params.push(startDate.toISOString());
+        }
+        if (endDate && !isNaN(endDate.getTime())) {
+          sql += ` AND created_at < $${paramIdx++}`;
+          params.push(endDate.toISOString());
+        }
+        sql += ` ORDER BY created_at DESC LIMIT $${paramIdx++}`;
+        params.push(limit);
+        const result = await pool.query(sql, params);
         const facts = result.rows.map(rowToFact);
         if (facts.length === 0) {
-          return { content: [{ type: "text", text: JSON.stringify({ facts: [], trace: "no facts in bank", bankId }) }] };
+          const traceMsg = temporalTrace === "none" ? "no facts in bank" : `${temporalTrace}; no facts matched`;
+          return { content: [{ type: "text", text: JSON.stringify({ facts: [], trace: traceMsg, bankId }) }] };
         }
-        const { facts: selected, trace } = hybridRecall(facts, String(a.query ?? ""), limit);
-        return { content: [{ type: "text", text: JSON.stringify({ facts: selected, trace, bankId }) }] };
+        const { facts: selected, trace } = hybridRecall(facts, rawQuery, limit);
+        return { content: [{ type: "text", text: JSON.stringify({ facts: selected, trace: `${trace} · ${temporalTrace}`, bankId }) }] };
       } catch (err) {
         // Fallback to simple SQL if hybrid fails
         const fallback = await pool.query(
