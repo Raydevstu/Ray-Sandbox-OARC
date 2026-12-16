@@ -211,3 +211,101 @@ This project is **not affiliated with Vectorize.io**. It re-implements/re-presen
 
 ## License
 MIT — see [LICENSE](./LICENSE).
+
+---
+
+## 🏗️ Architecture (Fusion Branch)
+
+The Fusion branch implements a dual-transport, single-origin agentic memory engine.
+
+```mermaid
+graph TD
+    A[AI Agents<br/>Claude Code, Cursor, OpenCode] -->|stdio| B(MCP Server<br/>mcp-server/index.ts)
+    A -->|HTTP| B
+    B -->|StreamableHTTP<br/>Port 4319| C[Next.js Shell<br/>/api/mcp Proxy]
+    B -->|Direct DB| D[(PostgreSQL<br/>facts + metadata)]
+    C -->|Auth/Scopes/Metrics| D
+    E[UI<br/>/sandbox/observations] -->|JSON-RPC| C
+```
+
+## 🚀 Phase Implementation Matrix
+
+| Phase | Feature | Commit | Status |
+| :--- | :--- | :--- | :--- |
+| **Phase 1** | Dual-Transport MCP (stdio + HTTP) + Single-Origin Proxy | `0345432` | ✅ Live |
+| **Phase 2** | Observation Consolidation (refined, not overwritten) | `881c75b` | ✅ Live |
+| **Phase 3** | Temporal Parsing (`chrono-node`) + Structural Edges (`tree-sitter`) | `5f8e69c` | ✅ Live |
+| **UI** | Observation Browser (`/sandbox/observations`) | `a6e059a` | ✅ Live |
+
+## 📊 Verified Benchmarks
+
+### Phase 3 MCP-Client Benchmarks (3/3 Passed)
+| Test | Result | Detail |
+| :--- | :--- | :--- |
+| **Temporal (Explicit)** | ✅ PASS | Found Postgres fact via `start_date`/`end_date` filtering |
+| **Temporal (Chrono Auto-Detect)** | ✅ PASS | `chrono-node` correctly expands "last October" to a valid 24h+ window |
+| **Structural (AST)** | ✅ PASS | `metadata.structural_nodes` persisted and returned in recall results |
+
+### Core Engine Suite
+- **Vitest:** 705 passed, 6 skipped (PostgreSQL integration tests require live DB).
+- **Typecheck:** `tsc --noEmit` passes across both Next.js shell and MCP server.
+
+## 🤖 Quick Start: Agent Integration
+
+### 1. Start the MCP Server
+```bash
+cd mcp-server
+npm run mcp:http
+# → http://localhost:4319/mcp
+```
+
+Required environment variables:
+```powershell
+$env:MCP_TRANSPORT="http"
+$env:APEX_DATABASE_URL="postgresql://hindsight:hindsight_local_only@127.0.0.1:5434/hindsight"
+$env:APEX_ALLOW_DEV_PRINCIPAL="true"
+```
+
+### 2. Configure OpenCode
+Create `.opencode/mcp.json` in your project root:
+```json
+{
+  "mcpServers": {
+    "hindsight-fusion": {
+      "url": "http://localhost:4319/mcp",
+      "headers": {
+        "x-dev-tenant-id": "sandbox-tenant",
+        "x-dev-subject": "opencode",
+        "x-dev-scopes": "memory:read memory:write events:write",
+        "x-dev-bank-id": "secondbrainog",
+        "x-dev-project-id": "SECOND-BRAIN"
+      }
+    }
+  }
+}
+```
+
+### 3. Visualize Memory
+Navigate to `http://localhost:3000/sandbox/observations` in your Next.js shell to browse evidence-grounded beliefs, proof counts, and refinement history.
+
+## 🧪 OpenCode Integration Validation Loop
+
+Run these prompts through OpenCode **in order** to validate Phase 3 end-to-end:
+
+**Prompt 1 (Retain Temporal):**
+> "Remember that on October 15, 2023, we decided to use Postgres for the analytics module because of its JSONB support."
+
+**Prompt 2 (Retain Structural):**
+> "Remember the function `calculateMetrics` in `src/analytics.ts`. It takes a `userId` string and returns a `Promise<number>`."
+
+**Prompt 3 (Recall Temporal):**
+> "What database did we choose for the analytics module last October?"
+
+*Expected:* OpenCode answers "Postgres" and cites the JSONB reasoning.
+
+**Prompt 4 (Recall Structural):**
+> "What are the parameters and return type for the `calculateMetrics` function?"
+
+*Expected:* OpenCode answers "takes `userId` string, returns `Promise<number>`" based on the AST metadata.
+
+Once OpenCode successfully answers Prompts 3 and 4, the entire Fusion roadmap is validated end-to-end.

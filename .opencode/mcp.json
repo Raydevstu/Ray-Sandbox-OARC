@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "hindsight-fusion": {
+      "url": "http://localhost:4319/mcp",
+      "headers": {
+        "x-dev-tenant-id": "sandbox-tenant",
+        "x-dev-subject": "opencode",
+        "x-dev-scopes": "memory:read memory:write events:write",
+        "x-dev-bank-id": "secondbrainog",
+        "x-dev-project-id": "SECOND-BRAIN"
+      }
+    }
+  }
+}
