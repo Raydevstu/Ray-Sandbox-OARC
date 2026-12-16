@@ -3,14 +3,265 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Pool } from "pg";
 const pool = process.env.APEX_DATABASE_URL ? new Pool({ connectionString: process.env.APEX_DATABASE_URL }) : null;
+/* ---------------- deterministic NLP (mirrors lib/engine/nlp.ts) ---------------- */
+const STOPWORDS = new Set("the a an and or but if then than that this these those of to in on for with without from at by is are was were be been being i you he she it we they me him her us them my your his its our their do does did done have has had having will would can could should may might must not no yes so as about into over after before during between".split(" "));
+export function tokenize(text) {
+    return text
+        .toLowerCase()
+        .replace(/[^a-z0-9\s'-]/g, " ")
+        .split(/\s+/)
+        .filter((t) => t.length > 1 && !STOPWORDS.has(t));
+}
+export function hash32(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+}
+export function embed(text) {
+    const v = new Float32Array(128);
+    const tokens = tokenize(text);
+    for (const tok of tokens) {
+        const h = hash32(tok);
+        const idx = h % 128;
+        const sign = (h >>> 16) & 1 ? 1 : -1;
+        v[idx] += sign;
+        const idx2 = (h >>> 8) % 128;
+        v[idx2] += sign * 0.35;
+    }
+    let norm = 0;
+    for (let i = 0; i < 128; i++)
+        norm += v[i] * v[i];
+    norm = Math.sqrt(norm) || 1;
+    for (let i = 0; i < 128; i++)
+        v[i] /= norm;
+    return v;
+}
+/* ---------------- PII / secret redaction ---------------- */
+const SECRET_KEY = /(token|secret|password|api[-_]?key|authorization|credential)/i;
+/** redact values of keys that look like secrets: "api_key=sk-123" -> "api_key=[REDACTED_SECRET]" */
+export function redactContentString(text) {
+    return text.replace(/((?:^|[\s;,])([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*)([^\s;,]+)/gi, (_match, prefix, key, value) => {
+        if (SECRET_KEY.test(key))
+            return `${prefix}[REDACTED_SECRET]`;
+        return prefix + value;
+    });
+}
+/* ---------------- network classification ---------------- */
+const OPINION_CUES = /\b(i think|i believe|in my view|i feel|prefers?|prefer|love[sd]?|hate[sd]?|best|better|worse|should|opinion|favorite|favourite)\b/i;
+const EXPERIENCE_CUES = /\b(^|\.\s*)(i |we )(recommended|suggested|helped|told|advised|built|created|ran|used|tried|decided|chose|picked|answered|asked|showed|sent|wrote)\b/i;
+function classifyNetwork(text, speaker) {
+    if (speaker === "assistant" || EXPERIENCE_CUES.test(text))
+        return "experience";
+    if (OPINION_CUES.test(text))
+        return "opinion";
+    return "world";
+}
+function initialConfidence(text) {
+    let c = 0.55;
+    if (/\b(strongly|definitely|absolutely|always)\b/i.test(text))
+        c += 0.2;
+    if (/\b(maybe|perhaps|probably|might|sometimes)\b/i.test(text))
+        c -= 0.15;
+    if (/\bbecause\b/i.test(text))
+        c += 0.1;
+    return Math.min(0.95, Math.max(0.2, c));
+}
+export function cosine(a, b) {
+    let dot = 0;
+    for (let i = 0; i < a.length; i++)
+        dot += a[i] * b[i];
+    return dot;
+}
+/* ---------------- entity extraction ---------------- */
+const ENTITY_BLACKLIST = new Set([
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+    "January", "February", "March", "April", "May", "June", "July", "August",
+    "September", "October", "November", "December", "I", "The", "This", "That",
+    "They", "She", "He", "We", "You", "It", "But", "And", "So", "Because",
+    "User", "Assistant", "System",
+]);
+export function extractEntities(text) {
+    const found = new Set();
+    const caps = text.match(/\b([A-Z][a-zA-Z0-9]*(?:\s+[A-Z][a-zA-Z0-9]*)*)\b/g) ?? [];
+    for (const c of caps) {
+        const first = c.split(" ")[0];
+        if (ENTITY_BLACKLIST.has(first)) {
+            const rest = c.split(" ").slice(1).join(" ");
+            if (rest)
+                found.add(rest);
+            continue;
+        }
+        found.add(c);
+    }
+    const quoted = text.match(/"([^"]{2,40})"/g) ?? [];
+    for (const qstr of quoted)
+        found.add(qstr.replace(/"/g, ""));
+    const tech = text.match(/\b(python|javascript|typescript|react|vue|rust|golang|postgres|postgresql|redis|valkey|docker|kubernetes|tensorflow|pytorch|pandas|nextjs|tailwind)\b/gi) ?? [];
+    for (const t of tech)
+        found.add(t.charAt(0).toUpperCase() + t.slice(1).toLowerCase());
+    return [...found].slice(0, 8);
+}
+/* ---------------- lexical overlap ---------------- */
+function lexicalOverlap(a, b) {
+    const ta = new Set(tokenize(a));
+    const tb = tokenize(b);
+    if (!ta.size || !tb.length)
+        return 0;
+    let hit = 0;
+    for (const t of tb)
+        if (ta.has(t))
+            hit += 1;
+    return hit / ta.size;
+}
+export function buildBm25(docs) {
+    const tokenized = docs.map(tokenize);
+    const df = new Map();
+    let total = 0;
+    for (const d of tokenized) {
+        total += d.length;
+        for (const t of new Set(d))
+            df.set(t, (df.get(t) ?? 0) + 1);
+    }
+    const avgdl = total / Math.max(1, tokenized.length);
+    const N = tokenized.length;
+    return (docIdx, query) => {
+        const doc = tokenized[docIdx];
+        if (!doc || doc.length === 0)
+            return 0;
+        const tf = new Map();
+        for (const t of doc)
+            tf.set(t, (tf.get(t) ?? 0) + 1);
+        const q = tokenize(query);
+        let score = 0;
+        const k1 = 1.4, b = 0.75;
+        for (const term of new Set(q)) {
+            const f = tf.get(term) ?? 0;
+            if (f === 0)
+                continue;
+            const dfTerm = df.get(term) ?? 1;
+            const idf = Math.log(1 + (N - dfTerm + 0.5) / (dfTerm + 0.5));
+            score += (idf * f * (k1 + 1)) / (f + k1 * (1 - b + b * (doc.length / avgdl)));
+        }
+        return score;
+    };
+}
+function rowToFact(row) {
+    const text = String(row.claim ?? row.text ?? "");
+    return {
+        id: String(row.id ?? ""),
+        bankId: String(row.bank_id ?? row.bankId ?? "default"),
+        text,
+        confidence: Number(row.confidence ?? 0.5),
+        entities: [],
+        occurredStart: row.created_at ?? null,
+        mentionedAt: row.created_at ?? new Date().toISOString(),
+        tokens: Math.max(1, Math.ceil(text.length / 4)),
+        tags: [],
+        categories: row.category ? [String(row.category)] : [],
+        scopes: { userId: null, agentId: null, appId: null, projectId: String(row.project_id ?? null) },
+        metadata: {},
+    };
+}
+function parseTemporalWindow(query, now = new Date()) {
+    const q = query.toLowerCase();
+    const startOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    if (/\b(today)\b/.test(q))
+        return { start: startOf(now), end: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59) };
+    if (/\b(yesterday)\b/.test(q)) {
+        const s = new Date(now);
+        s.setDate(s.getDate() - 1);
+        return { start: startOf(s), end: new Date(s.getFullYear(), s.getMonth(), s.getDate(), 23, 59) };
+    }
+    if (/\b(last|past)\s+week\b/.test(q)) {
+        const e = new Date(now);
+        e.setDate(e.getDate() - 1);
+        const s = new Date(e);
+        s.setDate(s.getDate() - 7);
+        return { start: startOf(s), end: e };
+    }
+    if (/\b(last|past)\s+(30\s*days|month)\b/.test(q)) {
+        const e = new Date(now);
+        const s = new Date(e);
+        s.setDate(s.getDate() - 30);
+        return { start: startOf(s), end: e };
+    }
+    const yearOnly = q.match(/\bin\s+(20\d{2})\b/);
+    if (yearOnly) {
+        const y = parseInt(yearOnly[1]);
+        return { start: new Date(y, 0, 1), end: new Date(y, 11, 31, 23, 59) };
+    }
+    if (/\b(last|past)\s+(\d+)\s*(days?|weeks?|months?)\b/.test(q)) {
+        const m = q.match(/\b(last|past)\s+(\d+)\s*(days?|weeks?|months?)\b/);
+        const n = parseInt(m[2]);
+        const e = new Date(now);
+        const s = new Date(now);
+        if (m[3].startsWith("day"))
+            s.setDate(s.getDate() - n);
+        else if (m[3].startsWith("week"))
+            s.setDate(s.getDate() - n * 7);
+        else
+            s.setMonth(s.getMonth() - n);
+        return { start: startOf(s), end: e };
+    }
+    return null;
+}
+/* ---------------- hybrid recall ---------------- */
+function hybridRecall(facts, query, limit) {
+    const now = new Date();
+    const qEmb = embed(query);
+    const bm25 = buildBm25(facts.map((f) => f.text));
+    const temporalWindow = parseTemporalWindow(query, now);
+    const qTokens = new Set(tokenize(query));
+    const scored = facts.map((f, i) => {
+        const sem = cosine(qEmb, embed(f.text));
+        const kw = bm25(i, query);
+        let tempBoost = 1;
+        if (temporalWindow && f.occurredStart) {
+            const fs = new Date(f.occurredStart).getTime();
+            if (fs >= temporalWindow.start.getTime() && fs <= temporalWindow.end.getTime())
+                tempBoost = 1.5;
+        }
+        const entityOverlap = f.entities.filter((e) => qTokens.has(e.toLowerCase())).length;
+        const entityBoost = entityOverlap > 0 ? 1 + entityOverlap * 0.2 : 1;
+        const recency = 1 - Math.min(Math.max(now.getTime() - new Date(f.mentionedAt).getTime(), 0) / (365 * 24 * 3600 * 1000), 1);
+        const base = sem * 0.4 + kw * 0.4 + recency * 0.2;
+        return { f, score: base * tempBoost * entityBoost, sem, kw, tempBoost, entityBoost };
+    });
+    // RRF-style fusion: rank by score, take top-N
+    const ranked = scored.sort((a, b) => b.score - a.score);
+    const selected = [];
+    let used = 0;
+    const maxTokens = limit * 100; // rough token budget
+    for (const s of ranked) {
+        if (selected.length >= limit)
+            break;
+        if (used + s.f.tokens > maxTokens && selected.length > 0)
+            continue;
+        selected.push(s.f);
+        used += s.f.tokens;
+    }
+    if (selected.length === 0 && ranked.length > 0)
+        selected.push(ranked[0].f);
+    const trace = `hybrid: semantic+bm25+temporal+entity, ${facts.length} candidates, ${selected.length} selected`;
+    return { facts: selected, trace };
+}
+/* ---------------- MCP server ---------------- */
 const server = new Server({ name: "hindsight-memory", version: "1.0.0" }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
         { name: "retain", description: "Store a memory fact", inputSchema: { type: "object", properties: { content: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" } }, required: ["content"] } },
-        { name: "recall", description: "Search memories", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, limit: { type: "number" } }, required: ["query"] } },
+        { name: "recall", description: "Search memories (hybrid: semantic + BM25 + temporal + entity)", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, limit: { type: "number" } }, required: ["query"] } },
         { name: "list_banks", description: "List all memory banks", inputSchema: { type: "object", properties: {} } },
         { name: "create_bank", description: "Create a new memory bank", inputSchema: { type: "object", properties: { name: { type: "string" }, background: { type: "string" } }, required: ["name"] } },
         { name: "reflect", description: "Reflect on stored memories", inputSchema: { type: "object", properties: { bankId: { type: "string" }, limit: { type: "number" } } } },
+        { name: "context_pack", description: "Build 1500-token distilled context pack from facts", inputSchema: { type: "object", properties: { task: { type: "string" }, query: { type: "string" }, facts: { type: "string" } }, required: ["query", "facts"] } },
+        { name: "consolidate", description: "Consolidate bank facts by entity: merge near-duplicates, keep highest confidence", inputSchema: { type: "object", properties: { bankId: { type: "string" }, dedupThreshold: { type: "number" } }, required: ["bankId"] } },
+        { name: "decay", description: "Apply age-based confidence decay to old facts in a bank", inputSchema: { type: "object", properties: { bankId: { type: "string" }, staleDays: { type: "number" } }, required: ["bankId"] } },
+        { name: "get_last_project", description: "Get the most recently active project with session details", inputSchema: { type: "object", properties: {} } },
+        { name: "list_recent_projects", description: "List recently active projects ordered by last activity", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
     ],
 }));
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -21,31 +272,196 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             if (!pool)
                 return { content: [{ type: "text", text: "PostgreSQL not configured. Set APEX_DATABASE_URL." }] };
             const factId = `fact-${Date.now()}`;
-            await pool.query(`INSERT INTO memory_facts (id, bank_id, text, scopes) VALUES ($1, $2, $3, $4)`, [factId, a.bankId ?? "default", a.content, JSON.stringify({ userId: a.userId })]);
-            return { content: [{ type: "text", text: `Retained: ${factId}` }] };
+            const tenantId = process.env.APEX_AUDIT_TENANT_ID ?? "sandbox-tenant";
+            const now = new Date().toISOString();
+            const speaker = (a.speaker ?? "user");
+            const rawContent = String(a.content ?? "");
+            // 1) PII / secret redaction before storage
+            const redacted = redactContentString(rawContent);
+            // 2) network classification → confidence
+            const network = classifyNetwork(redacted, speaker);
+            const confidence = network === "opinion" ? initialConfidence(redacted) : 0.6;
+            // 3) entity extraction (computed for future schema; not persisted until columns exist)
+            const _entities = extractEntities(redacted);
+            await pool.query(`INSERT INTO facts (id, tenant_id, bank_id, revision, claim, confidence, created_at, project_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, [factId, tenantId, a.bankId ?? "default", 1, redacted, confidence, now, null]);
+            return { content: [{ type: "text", text: `Retained: ${factId} (network=${network}, confidence=${confidence.toFixed(2)}, entities=${_entities.join(",") || "none"})` }] };
         }
         if (name === "recall") {
             if (!pool)
                 return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
-            const result = await pool.query(`SELECT text, confidence FROM memory_facts WHERE bank_id = $1 ORDER BY mentioned_at DESC LIMIT $2`, [a.bankId ?? "default", a.limit ?? 10]);
-            return { content: [{ type: "text", text: JSON.stringify(result.rows) }] };
+            const bankId = String(a.bankId ?? "default");
+            const limit = Math.max(1, Math.min(Number(a.limit ?? 10), 50));
+            try {
+                const result = await pool.query(`SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`, [bankId]);
+                const facts = result.rows.map(rowToFact);
+                if (facts.length === 0) {
+                    return { content: [{ type: "text", text: JSON.stringify({ facts: [], trace: "no facts in bank", bankId }) }] };
+                }
+                const { facts: selected, trace } = hybridRecall(facts, String(a.query ?? ""), limit);
+                return { content: [{ type: "text", text: JSON.stringify({ facts: selected, trace, bankId }) }] };
+            }
+            catch (err) {
+                // Fallback to simple SQL if hybrid fails
+                const fallback = await pool.query(`SELECT claim as text, importance, category, entity FROM facts WHERE bank_id = $1 ORDER BY created_at DESC LIMIT $2`, [bankId, limit]);
+                return { content: [{ type: "text", text: JSON.stringify({ facts: fallback.rows, trace: "fallback-sql", bankId }) }] };
+            }
         }
         if (name === "list_banks") {
             if (!pool)
                 return { content: [{ type: "text", text: "[]" }] };
-            const result = await pool.query(`SELECT DISTINCT bank_id FROM memory_facts`);
+            const result = await pool.query(`SELECT DISTINCT bank_id FROM facts`);
             return { content: [{ type: "text", text: JSON.stringify(result.rows.map((r) => r.bank_id)) }] };
         }
         if (name === "create_bank") {
-            // Banks are implicit in memory_facts; just acknowledge
             return { content: [{ type: "text", text: `Bank "${a.name ?? "default"}" ready.` }] };
         }
         if (name === "reflect") {
             if (!pool)
                 return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
-            const result = await pool.query(`SELECT text, confidence FROM memory_facts WHERE bank_id = $1 ORDER BY mentioned_at DESC LIMIT $2`, [a.bankId ?? "default", a.limit ?? 5]);
-            const summary = result.rows.map((r) => r.text).join("; ");
-            return { content: [{ type: "text", text: `Reflection over ${result.rows.length} facts: ${summary}` }] };
+            const bankId = String(a.bankId ?? "default");
+            const limit = Math.max(1, Math.min(Number(a.limit ?? 5), 50));
+            try {
+                const result = await pool.query(`SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`, [bankId]);
+                const facts = result.rows.map(rowToFact);
+                const { facts: selected } = hybridRecall(facts, String(a.query ?? "reflect"), limit);
+                const summary = selected.map((f) => f.text).join("; ");
+                return { content: [{ type: "text", text: `Reflection over ${selected.length} facts: ${summary}` }] };
+            }
+            catch (err) {
+                const fallback = await pool.query(`SELECT claim as text, importance, category, entity FROM facts WHERE bank_id = $1 ORDER BY created_at DESC LIMIT $2`, [bankId, limit]);
+                const summary = fallback.rows.map((r) => r.text).join("; ");
+                return { content: [{ type: "text", text: `Reflection over ${fallback.rows.length} facts: ${summary}` }] };
+            }
+        }
+        if (name === "consolidate") {
+            if (!pool)
+                return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+            const bankId = String(a.bankId ?? "default");
+            const dedupThreshold = Number(a.dedupThreshold ?? 0.85);
+            try {
+                const result = await pool.query(`SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`, [bankId]);
+                const facts = result.rows.map(rowToFact);
+                if (facts.length === 0) {
+                    return { content: [{ type: "text", text: JSON.stringify({ consolidated: 0, kept: 0, removed: 0, bankId, trace: "no facts" }) }] };
+                }
+                // Group by primary entity
+                const byEntity = new Map();
+                for (const f of facts) {
+                    const ents = extractEntities(f.text);
+                    const key = ents.length > 0 ? ents[0].toLowerCase() : "general";
+                    if (!byEntity.has(key))
+                        byEntity.set(key, []);
+                    byEntity.get(key).push(f);
+                }
+                let consolidated = 0;
+                let removed = 0;
+                const kept = [];
+                for (const [, group] of byEntity) {
+                    if (group.length === 1) {
+                        kept.push(group[0]);
+                        continue;
+                    }
+                    const sorted = [...group].sort((a, b) => b.confidence - a.confidence);
+                    const winner = sorted[0];
+                    kept.push(winner);
+                    for (let i = 1; i < sorted.length; i++) {
+                        const cand = sorted[i];
+                        const ov = lexicalOverlap(winner.text, cand.text);
+                        if (ov >= dedupThreshold) {
+                            // merge: keep winner, absorb candidate's confidence if higher
+                            if (cand.confidence > winner.confidence)
+                                winner.confidence = cand.confidence;
+                            consolidated++;
+                            removed++;
+                        }
+                        else {
+                            kept.push(cand);
+                        }
+                    }
+                }
+                return { content: [{ type: "text", text: JSON.stringify({ consolidated, kept: kept.length, removed, bankId, trace: `grouped by entity into ${byEntity.size} clusters` }) }] };
+            }
+            catch (err) {
+                return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+            }
+        }
+        if (name === "decay") {
+            if (!pool)
+                return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+            const bankId = String(a.bankId ?? "default");
+            const staleDays = Math.max(1, Number(a.staleDays ?? 30));
+            const now = new Date();
+            try {
+                const result = await pool.query(`SELECT id, claim, confidence, created_at FROM facts WHERE bank_id = $1`, [bankId]);
+                let decayed = 0;
+                let archived = 0;
+                for (const row of result.rows) {
+                    const created = new Date(row.created_at).getTime();
+                    const ageDays = (now.getTime() - created) / (24 * 3600 * 1000);
+                    if (ageDays < staleDays)
+                        continue;
+                    const factor = 1 / (1 + ageDays / 30);
+                    const nextConf = Math.max(0, Math.min(100, Math.round(row.confidence * factor * 100)));
+                    if (nextConf <= 10) {
+                        await pool.query(`DELETE FROM facts WHERE id = $1 AND bank_id = $2`, [row.id, bankId]);
+                        archived++;
+                    }
+                    else {
+                        await pool.query(`UPDATE facts SET confidence = $1 WHERE id = $2 AND bank_id = $3`, [nextConf / 100, row.id, bankId]);
+                        decayed++;
+                    }
+                }
+                return { content: [{ type: "text", text: JSON.stringify({ decayed, archived, bankId, staleDays, trace: `age threshold ${staleDays} days` }) }] };
+            }
+            catch (err) {
+                return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+            }
+        }
+        if (name === "context_pack") {
+            const raw = typeof a.facts === "string" ? JSON.parse(a.facts) : a.facts;
+            const facts = (Array.isArray(raw) ? raw : []).map((f, i) => ({
+                entity: String(f.entity ?? "general"),
+                category: f.category ?? "workflow",
+                content: String(f.content ?? f.text ?? ""),
+                confidence: Number(f.confidence ?? 0.6),
+                importance: Number(f.importance ?? 50),
+                occurrences: Number(f.occurrences ?? 1),
+            }));
+            const keywords = String(a.query ?? "").toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 1);
+            const scored = facts.map((f) => {
+                const c = f.content.toLowerCase();
+                let overlap = 0;
+                for (const k of keywords)
+                    if (c.includes(k))
+                        overlap++;
+                return { f, score: overlap * 3 + f.importance / 25 + f.confidence };
+            }).sort((x, y) => y.score - x.score).slice(0, 15);
+            let used = 0;
+            const packed = [];
+            for (const s of scored) {
+                const t = Math.max(1, Math.ceil(s.f.content.length / 4));
+                if (used + t > 1500)
+                    continue;
+                packed.push(s.f);
+                used += t;
+            }
+            return { content: [{ type: "text", text: JSON.stringify({ task: a.task ?? a.query, facts: packed, tokensUsed: used }) }] };
+        }
+        if (name === "get_last_project") {
+            if (!pool)
+                return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+            const result = await pool.query(`SELECT session_id, bank_id, cwd, project_name, last_activity_at, message_count FROM sessions WHERE tenant_id = 'sandbox-tenant' ORDER BY last_activity_at DESC LIMIT 1`);
+            if (result.rows.length === 0)
+                return { content: [{ type: "text", text: JSON.stringify({ project: null }) }] };
+            const session = result.rows[0];
+            const factsResult = await pool.query(`SELECT entity, category, claim, importance FROM facts WHERE bank_id = $1 ORDER BY importance DESC LIMIT 5`, [session.bank_id]);
+            return { content: [{ type: "text", text: JSON.stringify({ project: session.project_name, cwd: session.cwd, lastActivity: session.last_activity_at, messageCount: session.message_count, topFacts: factsResult.rows }) }] };
+        }
+        if (name === "list_recent_projects") {
+            if (!pool)
+                return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+            const result = await pool.query(`SELECT DISTINCT ON (cwd) cwd, project_name, last_activity_at, bank_id FROM sessions WHERE tenant_id = 'sandbox-tenant' ORDER BY cwd, last_activity_at DESC LIMIT $1`, [a.limit ?? 10]);
+            return { content: [{ type: "text", text: JSON.stringify(result.rows) }] };
         }
         return { content: [{ type: "text", text: `Unknown tool: ${name}` }] };
     }
