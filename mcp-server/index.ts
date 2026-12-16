@@ -120,17 +120,6 @@ export function extractEntities(text: string): string[] {
   return [...found].slice(0, 8);
 }
 
-/* ---------------- lexical overlap ---------------- */
-
-function lexicalOverlap(a: string, b: string): number {
-  const ta = new Set(tokenize(a));
-  const tb = tokenize(b);
-  if (!ta.size || !tb.length) return 0;
-  let hit = 0;
-  for (const t of tb) if (ta.has(t)) hit += 1;
-  return hit / ta.size;
-}
-
 export function buildBm25(docs: string[]) {
   const tokenized = docs.map(tokenize);
   const df = new Map<string, number>();
@@ -258,6 +247,95 @@ function hybridRecall(facts: Fact[], query: string, limit: number): { facts: Fac
   return { facts: selected, trace };
 }
 
+/* ---------------- observation consolidation ---------------- */
+
+export interface ObservationEvidence {
+  fact_id: string;
+  quote: string;
+  timestamp: string;
+}
+
+export interface ObservationHistoryEntry {
+  timestamp: string;
+  change_type: "created" | "refined" | "contradicted" | "strengthened";
+  reason: string;
+}
+
+export interface Observation {
+  id: string;
+  topic: string;
+  summary: string;
+  evidence: ObservationEvidence[];
+  proof_count: number;
+  created_at: string;
+  updated_at: string;
+  history: ObservationHistoryEntry[];
+}
+
+export interface ConsolidationResult {
+  observations_created: number;
+  observations_updated: number;
+  facts_merged: number;
+  observations: Observation[];
+}
+
+/**
+ * Pure consolidation: groups facts by primary entity and merges them into
+ * evidence-grounded observations. Rule: refined, not overwritten.
+ * No database side effects — testable without PostgreSQL.
+ */
+export function consolidateFacts(facts: Fact[]): ConsolidationResult {
+  const byEntity = new Map<string, Fact[]>();
+  for (const f of facts) {
+    const ents = extractEntities(f.text);
+    const key = ents.length > 0 ? ents[0].toLowerCase() : "general";
+    if (!byEntity.has(key)) byEntity.set(key, []);
+    byEntity.get(key)!.push(f);
+  }
+
+  const now = new Date().toISOString();
+  let observationsCreated = 0;
+  let observationsUpdated = 0;
+  let factsMerged = 0;
+  const observations: Observation[] = [];
+
+  for (const [topic, groupFacts] of byEntity) {
+    const sorted = [...groupFacts].sort((a, b) => b.confidence - a.confidence);
+    const evidence: ObservationEvidence[] = groupFacts.map((f) => ({
+      fact_id: f.id,
+      quote: f.text.slice(0, 140),
+      timestamp: f.mentionedAt,
+    }));
+    const primary = sorted[0];
+    // Refined, not overwritten: primary fact leads the summary, remaining facts are appended as supporting evidence.
+    const summary =
+      groupFacts.length === 1
+        ? primary.text
+        : `${primary.text} Additionally: ${sorted.slice(1).map((f) => f.text.slice(0, 100)).join(" · ")}`;
+    observations.push({
+      id: `obs_${topic}_${Date.now()}`,
+      topic,
+      summary,
+      evidence,
+      proof_count: groupFacts.length,
+      created_at: now,
+      updated_at: now,
+      history: [
+        { timestamp: now, change_type: "created", reason: `Initial consolidation from ${groupFacts.length} fact(s).` },
+      ],
+    });
+    factsMerged += groupFacts.length;
+    observationsCreated++;
+  }
+
+  return {
+    observations_created: observationsCreated,
+    observations_updated: observationsUpdated,
+    facts_merged: factsMerged,
+    observations,
+  };
+}
+
 /* ---------------- MCP server ---------------- */
 
 const server = new Server(
@@ -273,7 +351,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     { name: "create_bank", description: "Create a new memory bank", inputSchema: { type: "object", properties: { name: { type: "string" }, background: { type: "string" } }, required: ["name"] } },
     { name: "reflect", description: "Reflect on stored memories", inputSchema: { type: "object", properties: { bankId: { type: "string" }, limit: { type: "number" } } } },
     { name: "context_pack", description: "Build 1500-token distilled context pack from facts", inputSchema: { type: "object", properties: { task: { type: "string" }, query: { type: "string" }, facts: { type: "string" } }, required: ["query", "facts"] } },
-    { name: "consolidate", description: "Consolidate bank facts by entity: merge near-duplicates, keep highest confidence", inputSchema: { type: "object", properties: { bankId: { type: "string" }, dedupThreshold: { type: "number" } }, required: ["bankId"] } },
+    { name: "consolidate", description: "Merge related facts into evidence-grounded observations with proof counts and refinement history (refined, not overwritten).", inputSchema: { type: "object", properties: { bankId: { type: "string" }, dedupThreshold: { type: "number" } }, required: ["bankId"] } },
     { name: "decay", description: "Apply age-based confidence decay to old facts in a bank", inputSchema: { type: "object", properties: { bankId: { type: "string" }, staleDays: { type: "number" } }, required: ["bankId"] } },
     { name: "get_last_project", description: "Get the most recently active project with session details", inputSchema: { type: "object", properties: {} } },
     { name: "list_recent_projects", description: "List recently active projects ordered by last activity", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
@@ -361,7 +439,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (name === "consolidate") {
       if (!pool) return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
       const bankId = String(a.bankId ?? "default");
-      const dedupThreshold = Number(a.dedupThreshold ?? 0.85);
       try {
         const result = await pool.query(
           `SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`,
@@ -369,41 +446,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         );
         const facts = result.rows.map(rowToFact);
         if (facts.length === 0) {
-          return { content: [{ type: "text", text: JSON.stringify({ consolidated: 0, kept: 0, removed: 0, bankId, trace: "no facts" }) }] };
+          return { content: [{ type: "text", text: JSON.stringify({ observations_created: 0, observations_updated: 0, facts_merged: 0, bankId, observations: [], trace: "no facts" }) }] };
         }
-        // Group by primary entity
-        const byEntity = new Map<string, Fact[]>();
-        for (const f of facts) {
-          const ents = extractEntities(f.text);
-          const key = ents.length > 0 ? ents[0].toLowerCase() : "general";
-          if (!byEntity.has(key)) byEntity.set(key, []);
-          byEntity.get(key)!.push(f);
-        }
-        let consolidated = 0;
-        let removed = 0;
-        const kept: Fact[] = [];
-        for (const [, group] of byEntity) {
-          if (group.length === 1) {
-            kept.push(group[0]);
-            continue;
-          }
-          const sorted = [...group].sort((a, b) => b.confidence - a.confidence);
-          const winner = sorted[0];
-          kept.push(winner);
-          for (let i = 1; i < sorted.length; i++) {
-            const cand = sorted[i];
-            const ov = lexicalOverlap(winner.text, cand.text);
-            if (ov >= dedupThreshold) {
-              // merge: keep winner, absorb candidate's confidence if higher
-              if (cand.confidence > winner.confidence) winner.confidence = cand.confidence;
-              consolidated++;
-              removed++;
-            } else {
-              kept.push(cand);
-            }
-          }
-        }
-        return { content: [{ type: "text", text: JSON.stringify({ consolidated, kept: kept.length, removed, bankId, trace: `grouped by entity into ${byEntity.size} clusters` }) }] };
+        const consolidation = consolidateFacts(facts);
+        return { content: [{ type: "text", text: JSON.stringify({ ...consolidation, bankId, trace: `grouped by entity into ${consolidation.observations.length} clusters` }) }] };
       } catch (err) {
         return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
