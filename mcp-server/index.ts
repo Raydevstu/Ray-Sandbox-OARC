@@ -352,6 +352,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     { name: "reflect", description: "Reflect on stored memories", inputSchema: { type: "object", properties: { bankId: { type: "string" }, limit: { type: "number" } } } },
     { name: "context_pack", description: "Build 1500-token distilled context pack from facts", inputSchema: { type: "object", properties: { task: { type: "string" }, query: { type: "string" }, facts: { type: "string" } }, required: ["query", "facts"] } },
     { name: "consolidate", description: "Merge related facts into evidence-grounded observations with proof counts and refinement history (refined, not overwritten).", inputSchema: { type: "object", properties: { bankId: { type: "string" }, dedupThreshold: { type: "number" } }, required: ["bankId"] } },
+    { name: "list_observations", description: "Read-only: Retrieve consolidated observations for a bank, including proof counts, evidence quotes, and refinement history.", inputSchema: { type: "object", properties: { bankId: { type: "string" }, topic: { type: "string" }, minProofCount: { type: "number" } }, required: ["bankId"] } },
     { name: "decay", description: "Apply age-based confidence decay to old facts in a bank", inputSchema: { type: "object", properties: { bankId: { type: "string" }, staleDays: { type: "number" } }, required: ["bankId"] } },
     { name: "get_last_project", description: "Get the most recently active project with session details", inputSchema: { type: "object", properties: {} } },
     { name: "list_recent_projects", description: "List recently active projects ordered by last activity", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
@@ -450,6 +451,34 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
         const consolidation = consolidateFacts(facts);
         return { content: [{ type: "text", text: JSON.stringify({ ...consolidation, bankId, trace: `grouped by entity into ${consolidation.observations.length} clusters` }) }] };
+      } catch (err) {
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+      }
+    }
+    if (name === "list_observations") {
+      if (!pool) return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+      const bankId = String(a.bankId ?? "default");
+      const topicFilter = a.topic ? String(a.topic).toLowerCase() : null;
+      const minProofCount = a.minProofCount != null ? Math.max(1, Number(a.minProofCount)) : null;
+      try {
+        const result = await pool.query(
+          `SELECT id, bank_id, claim, confidence, created_at, project_id FROM facts WHERE bank_id = $1`,
+          [bankId]
+        );
+        const facts = result.rows.map(rowToFact);
+        if (facts.length === 0) {
+          return { content: [{ type: "text", text: JSON.stringify({ observations: [], total: 0, bankId, trace: "no facts" }) }] };
+        }
+        const consolidation = consolidateFacts(facts);
+        let filtered = consolidation.observations;
+        if (topicFilter) {
+          filtered = filtered.filter((o) => o.topic.toLowerCase().includes(topicFilter));
+        }
+        if (minProofCount != null) {
+          filtered = filtered.filter((o) => o.proof_count >= minProofCount);
+        }
+        filtered.sort((a, b) => b.proof_count - a.proof_count);
+        return { content: [{ type: "text", text: JSON.stringify({ observations: filtered, total: filtered.length, bankId, trace: `read-only consolidation of ${facts.length} fact(s) into ${filtered.length} observation(s)` }) }] };
       } catch (err) {
         return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
