@@ -1,7 +1,9 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Pool } from "pg";
+import { createServer } from "http";
 const pool = process.env.APEX_DATABASE_URL ? new Pool({ connectionString: process.env.APEX_DATABASE_URL }) : null;
 /* ---------------- deterministic NLP (mirrors lib/engine/nlp.ts) ---------------- */
 const STOPWORDS = new Set("the a an and or but if then than that this these those of to in on for with without from at by is are was were be been being i you he she it we they me him her us them my your his its our their do does did done have has had having will would can could should may might must not no yes so as about into over after before during between".split(" "));
@@ -469,5 +471,45 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
     }
 });
-const transport = new StdioServerTransport();
-await server.connect(transport);
+const TRANSPORT = process.env.MCP_TRANSPORT ?? "stdio";
+const HTTP_PORT = parseInt(process.env.MCP_HTTP_PORT ?? "4319", 10);
+if (TRANSPORT === "http") {
+    const httpServer = createServer(async (req, res) => {
+        res.setHeader("Access-Control-Allow-Origin", "http://localhost:3000");
+        res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+        res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+        if (req.method === "OPTIONS") {
+            res.writeHead(204);
+            res.end();
+            return;
+        }
+        if (req.method !== "POST" || req.url !== "/mcp") {
+            res.writeHead(404);
+            res.end();
+            return;
+        }
+        const transport = new StreamableHTTPServerTransport({
+            sessionIdGenerator: () => `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        });
+        await server.connect(transport);
+        let body = "";
+        req.on("data", (chunk) => (body += chunk));
+        req.on("end", async () => {
+            try {
+                await transport.handleRequest(req, res, JSON.parse(body));
+            }
+            catch (err) {
+                res.writeHead(500, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ error: err.message }));
+            }
+        });
+    });
+    httpServer.listen(HTTP_PORT, () => {
+        console.log(`[MCP] StreamableHTTP ready → http://localhost:${HTTP_PORT}/mcp`);
+    });
+}
+else {
+    const stdio = new StdioServerTransport();
+    await server.connect(stdio);
+    console.log("[MCP] stdio transport ready");
+}
