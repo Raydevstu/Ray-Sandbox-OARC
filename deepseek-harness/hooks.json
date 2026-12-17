@@ -1,0 +1,64 @@
+{
+  "description": "Ray Sandbox MCP memory automation (DeepSeek harness) — auto-retain conversation turns to PostgreSQL via MCP bridge",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ${HOOKS_ROOT}/../../scripts/mcp-hook-wrapper.mjs --role=user --tags=\"deepseek,user-prompt\"",
+            "statusMessage": "Ray Memory: user prompt captured",
+            "timeout": 15,
+            "env": {
+              "RAY_HOOK_ROLE": "user",
+              "RAY_MCP_TENANT_ID": "sandbox-tenant",
+              "RAY_MCP_BANK_ID": "secondbrainog",
+              "RAY_MCP_PROJECT_ID": "SECOND-BRAIN",
+              "RAY_MCP_URL": "http://localhost:4319/mcp"
+            }
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ${HOOKS_ROOT}/../../scripts/mcp-hook-wrapper.mjs --role=assistant --tags=\"deepseek,assistant-turn\"",
+            "statusMessage": "Ray Memory: assistant response captured",
+            "timeout": 15,
+            "env": {
+              "RAY_HOOK_ROLE": "assistant",
+              "RAY_MCP_TENANT_ID": "sandbox-tenant",
+              "RAY_MCP_BANK_ID": "secondbrainog",
+              "RAY_MCP_PROJECT_ID": "SECOND-BRAIN",
+              "RAY_MCP_URL": "http://localhost:4319/mcp"
+            }
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ${HOOKS_ROOT}/../../scripts/mcp-session-bridge.mjs retain-batch",
+            "statusMessage": "Ray Memory: session summary persisted",
+            "timeout": 30,
+            "env": {
+              "RAY_MCP_TENANT_ID": "sandbox-tenant",
+              "RAY_MCP_BANK_ID": "secondbrainog",
+              "RAY_MCP_PROJECT_ID": "SECOND-BRAIN",
+              "RAY_MCP_URL": "http://localhost:4319/mcp"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
