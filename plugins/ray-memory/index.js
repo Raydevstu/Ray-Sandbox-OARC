@@ -16,7 +16,11 @@ const AGENT = "opencode";
 function makePlugin(ctx) {
   const profile = core.loadProfile();
   const client = ctx?.client;
-  const directory = ctx?.directory ?? ctx?.project ?? ctx?.worktree ?? process.cwd();
+  const directory =
+    typeof ctx?.location?.directory === 'string' ? ctx.location.directory :
+    typeof ctx?.directory === 'string' ? ctx.directory :
+    typeof ctx?.worktree === 'string' ? ctx.worktree :
+    process.cwd();
   const send = core.makeSend(profile, profile.agentId);
 
   const sessions = new Map();
@@ -38,14 +42,39 @@ function makePlugin(ctx) {
   };
   // Crash recovery + periodic flush (60 s, unref'd).
   void flush();
-  const timer = setInterval(() => { void flush(); }, 60_000);
-  timer.unref?.();
+  const flushTimer = setInterval(() => { void flush(); }, 60_000);
+  flushTimer.unref?.();
+
+  // Stable session id used for heartbeat status writes.
+  const SESSION_ID_HEARTBEAT = "__hindsight_heartbeat__";
+
+  // Heartbeat: write status every 30 s so external dashboards (e.g. Cortex
+  // /api/memory/status) can show whether memory is active, even when no
+  // capture/recall event fired in the interval.
+  const heartbeatTimer = setInterval(() => {
+    try {
+      const s = ensure(SESSION_ID_HEARTBEAT);
+      const active = !profile.killSwitch && profile.captureEnabled !== false && !s.scope.skip;
+      core.writeStatus(AGENT, active ? "captured" : "uncaptured", {
+        source: "heartbeat",
+        scope: s.scope?.skip ? "skipped_" + s.scope.skip : "active",
+        cwd: s.scope?.display ?? directory,
+        bank: s.scope?.bank ?? profile.bankId,
+        project: s.scope?.project ?? profile.projectId,
+      });
+    } catch (e) { core.log(AGENT, `heartbeat failed: ${e?.message}`); }
+  }, 30_000);
+  heartbeatTimer.unref?.();
 
   async function injectOnce(s) {
     if (s.injected || profile.recallEnabled === false || profile.killSwitch || s.scope.skip) return null;
     const { bank, project } = scopeIds(s);
     if (!bank || !project) { core.writeStatus(AGENT, "skipped_no_scope", { cwd: s.scope.display ?? directory }); return null; }
-    const pack = await core.recallPack(profile, profile.agentId, { bank, project }, `session start ${s.scope.root ?? directory}`);
+    const pack = await core.recallPack(profile, profile.agentId, { bank, project }, `session start ${s.scope.root ?? directory}`, {
+      semantic: profile.recall?.semantic ?? false,
+      maxTokens: profile.recall?.maxTokens ?? profile.recallMaxTokens,
+    });
+    core.log(AGENT, `injectOnce: session=${s?.scope?.display ?? directory} pack=${pack ? pack.count : 0} chars=${pack ? pack.text.length : 0} injected=${s.injected}`);
     if (!pack) { core.writeStatus(AGENT, "recall_skipped_hub_down"); return null; }
     s.injected = true;
     core.echoAdd(AGENT, pack.hash);
@@ -74,9 +103,15 @@ function makePlugin(ctx) {
     core.writeStatus(AGENT, "captured", { tool: String(tool) });
   }
 
-  const textOf = (m) =>
-    (m?.parts ?? []).map((p) => (typeof p === "string" ? p : p?.text ?? "")).join("\n")
-    || (typeof m?.content === "string" ? m.content : "");
+  const textOf = (m) => {
+    const fromParts = (m?.parts ?? []).map((p) => (typeof p === "string" ? p : p?.text ?? "")).join("\n");
+    if (fromParts) return fromParts;
+    if (typeof m?.content === "string") return m.content;
+    if (Array.isArray(m?.content)) {
+      return m.content.map((c) => (typeof c === "string" ? c : c?.text ?? "")).filter(Boolean).join("\n");
+    }
+    return "";
+  };
 
   async function capture(sessionId, msgs) {
     const s = ensure(sessionId);
@@ -92,14 +127,17 @@ function makePlugin(ctx) {
     if (!fresh.length) return;
     const clean = [];
     let skipped = 0;
+    let seenEcho = 0;
+    let emptyText = 0;
     for (const m of fresh) {
       const text = textOf(m);
-      if (!text.trim()) continue;
-      if (core.echoHas(AGENT, core.sha256(text))) continue;
+      if (!text.trim()) { emptyText += 1; continue; }
+      if (core.echoHas(AGENT, core.sha256(text))) { seenEcho += 1; continue; }
       const r = core.redactText(text);
       skipped += r.skipped;
       if (r.text.trim()) clean.push({ role: m?.info?.role ?? m?.role ?? "user", content: r.text, timestamp: m?.info?.time?.created ?? Date.now() });
     }
+    core.log(AGENT, `capture: session=${sessionId} fresh=${fresh.length} clean=${clean.length} redacted=${skipped} empty=${emptyText} echo=${seenEcho}`);
     s.capturedUpTo = msgs.length;
     if (!clean.length) return;
     core.spoolAppend(AGENT, sessionId, {
@@ -117,7 +155,7 @@ function makePlugin(ctx) {
 
   // ---------- V2 registration (directory package path) ----------
   async function registerV2() {
-    core.log(AGENT, `v2 setup ctx keys: ${Object.keys(ctx ?? {}).join(",")}`);
+    core.log(AGENT, `v2 setup: location=${directory} hooks=session:${typeof ctx?.session?.hook === 'function'} tool:${typeof ctx?.tool?.hook === 'function'}`);
     if (typeof ctx?.session?.hook === "function") {
       await ctx.session.hook("context", async (event) => {
         try {

@@ -4,6 +4,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Pool } from "pg";
 import { createServer } from "http";
+import type { IncomingHttpHeaders } from "http";
 import * as chrono from "chrono-node";
 
 const pool = process.env.APEX_DATABASE_URL ? new Pool({ connectionString: process.env.APEX_DATABASE_URL }) : null;
@@ -622,18 +623,35 @@ function createMcpServer(): Server {
 const TRANSPORT = process.env.MCP_TRANSPORT ?? "stdio";
 const HTTP_PORT = parseInt(process.env.MCP_HTTP_PORT ?? "4319", 10);
 
+// Map OpenCode x-dev-* HTTP headers to MCP initialize params fields.
+// OpenCode sends agent/tenant/bank/project identity as headers; the hindsight-memory
+// server validates them as JSON-RPC initialize params body fields, so we inject them.
+function devHeadersToParams(headers: IncomingHttpHeaders): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
+  const subject = headers["x-dev-subject"];
+  const tenantId = headers["x-dev-tenant-id"];
+  const bankId = headers["x-dev-bank-id"];
+  const projectId = headers["x-dev-allowed-project-ids"];
+  if (subject) params.agentId = String(subject);
+  if (tenantId) params.tenantId = String(tenantId);
+  if (bankId) params.bankId = String(bankId);
+  if (projectId) params.projectId = String(projectId);
+  params.provider = "opencode";
+  return params;
+}
+
 if (TRANSPORT === "http") {
   const httpServer = createServer(async (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "http://localhost:3000");
     res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-dev-subject, x-dev-tenant-id, x-dev-scopes, x-dev-bank-id, x-dev-allowed-project-ids");
 
     if (req.method === "OPTIONS") {
       res.writeHead(204);
       res.end();
       return;
     }
-    if (req.method !== "POST" || req.url !== "/mcp") {
+    if (req.method !== "POST" || (req.url !== "/mcp" && req.url !== "/api/mcp")) {
       res.writeHead(404);
       res.end();
       return;
@@ -649,7 +667,12 @@ if (TRANSPORT === "http") {
     req.on("data", (chunk) => (body += chunk));
     req.on("end", async () => {
       try {
-        await transport.handleRequest(req, res, JSON.parse(body));
+        const parsed = JSON.parse(body);
+        // Inject x-dev-* headers into initialize params so the server can validate identity.
+        if (parsed.method === "initialize" && parsed.params && typeof parsed.params === "object") {
+          parsed.params = { ...parsed.params, ...devHeadersToParams(req.headers) };
+        }
+        await transport.handleRequest(req, res, parsed);
       } catch (err: any) {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: err.message }));

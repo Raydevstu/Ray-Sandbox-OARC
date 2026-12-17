@@ -488,16 +488,20 @@ export function memoryBlock(pack) {
 
 // Fail-open recall: bounded time, null on any failure so agents never block
 // on the hub.
-export async function recallPack(profile, agentId, scope, query) {
+export async function recallPack(profile, agentId, scope, query, opts = {}) {
   if (profile.recallEnabled === false) return null;
+  const bankIds = Array.isArray(scope?.bank) ? scope.bank : [scope?.bank ?? profile.bankId];
+  const projectIds = Array.isArray(scope?.project) ? scope.project : [scope?.project ?? profile.projectId];
+  // Use primary bank/project for the request
   const body = {
     query,
     tenantId: profile.tenantId,
-    bankId: scope?.bank ?? profile.bankId,
-    projectId: scope?.project ?? profile.projectId,
+    bankId: bankIds[0],
+    projectId: projectIds[0],
+    semantic: opts.semantic ?? false,
   };
-  // Token budget from the D1 profile shape when present, else a fact count.
-  if (profile.recallMaxTokens) body.maxTokens = profile.recallMaxTokens;
+  if (opts.maxTokens) body.maxTokens = opts.maxTokens;
+  else if (profile.recallMaxTokens) body.maxTokens = profile.recallMaxTokens;
   else body.limit = profile.recallLimit ?? 8;
   if (!body.bankId || !body.projectId) return null;
   const r = await postJson(
@@ -510,9 +514,13 @@ export async function recallPack(profile, agentId, scope, query) {
   if (!r.ok || !Array.isArray(facts) || facts.length === 0) return null;
   const text = facts.map((f) => String(f.content ?? '')).filter(Boolean).join('\n');
   if (!text) return null;
+  const tokensUsed = facts.reduce((sum, f) => sum + String(f.content ?? '').length / 4, 0);
   return {
     text,
     hash: crypto.createHash('sha256').update(text).digest('hex'),
     count: facts.length,
+    tokensUsed: Math.round(tokensUsed),
+    banks: bankIds,
+    projects: projectIds,
   };
 }
