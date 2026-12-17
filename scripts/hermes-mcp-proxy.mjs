@@ -20,17 +20,25 @@ const headers = {
 };
 let sessionId;
 
+import fs from 'node:fs';
+const logFile = 'C:/Users/kafsh/AppData/Local/hermes/cache/scratch/proxy-log.txt';
+const log = (msg) => { try { fs.appendFileSync(logFile, msg + '\n'); } catch {} };
+
 const write = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 
 async function forward(message) {
+  log('RECEIVED: ' + JSON.stringify(message).substring(0, 500));
   const params = message.params ? { ...message.params } : {};
   if (message.method === 'initialize') Object.assign(params, context);
   const requestHeaders = { ...headers };
   if (sessionId) requestHeaders['mcp-session-id'] = sessionId;
+  console.error('FORWARDING:', JSON.stringify(message).substring(0,200));
   const response = await fetch(endpoint, { method: 'POST', headers: requestHeaders, body: JSON.stringify({ ...message, params }) });
   const nextSessionId = response.headers.get('mcp-session-id');
   if (nextSessionId) sessionId = nextSessionId;
   const text = await response.text();
+  log('RESPONSE STATUS: ' + response.status);
+  log('RESPONSE: ' + text.substring(0, 500));
   if (!text) return;
   try { write(JSON.parse(text)); } catch { write({ jsonrpc: '2.0', id: message.id ?? null, error: { code: -32603, message: `Ray Memory returned HTTP ${response.status}` } }); }
 }

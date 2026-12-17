@@ -355,7 +355,7 @@ function createMcpServer(): Server {
   s.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
       { name: "retain", description: "Store a memory fact", inputSchema: { type: "object", properties: { content: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, file_path: { type: "string", description: "Optional file path for structural code parsing" } }, required: ["content"] } },
-      { name: "recall", description: "Search memories using 4-arm retrieval. Supports natural language time queries (e.g., \"last week\", \"in 2023\").", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, limit: { type: "number" }, start_date: { type: "string", description: "Inclusive start date (ISO 8601) for temporal filtering" }, end_date: { type: "string", description: "Exclusive end date (ISO 8601) for temporal filtering" } }, required: ["query"] } },
+      { name: "recall", description: "Search memories using 4-arm retrieval. Supports natural language time queries (e.g., \"last week\", \"in 2023\"). Supports hierarchical scope filters: sessionId, agentId, userId, memoryTier, crossSession.", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, projectId: { type: "string" }, userId: { type: "string" }, limit: { type: "number" }, start_date: { type: "string", description: "Inclusive start date (ISO 8601) for temporal filtering" }, end_date: { type: "string", description: "Exclusive end date (ISO 8601) for temporal filtering" }, sessionId: { type: "string", description: "Filter by specific session" }, agentId: { type: "string", description: "Filter by agent identity" }, memoryTier: { type: "string", enum: ["core", "archival", "recall"], description: "Filter by memory tier" }, crossSession: { type: "boolean", description: "Aggregate across sessions for user-level memory" } }, required: ["query"] } },
       { name: "list_banks", description: "List all memory banks", inputSchema: { type: "object", properties: {} } },
       { name: "create_bank", description: "Create a new memory bank", inputSchema: { type: "object", properties: { name: { type: "string" }, background: { type: "string" } }, required: ["name"] } },
       { name: "reflect", description: "Reflect on stored memories", inputSchema: { type: "object", properties: { bankId: { type: "string" }, limit: { type: "number" } } } },
@@ -365,6 +365,13 @@ function createMcpServer(): Server {
       { name: "decay", description: "Apply age-based confidence decay to old facts in a bank", inputSchema: { type: "object", properties: { bankId: { type: "string" }, staleDays: { type: "number" } }, required: ["bankId"] } },
       { name: "get_last_project", description: "Get the most recently active project with session details", inputSchema: { type: "object", properties: {} } },
       { name: "list_recent_projects", description: "List recently active projects ordered by last activity", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
+      // --- NEW: Temporal Knowledge Graph Tools ---
+      { name: "search_graph", description: "Hybrid search over facts + entities + relationships (BM25 + semantic + graph traversal). Supports hierarchical scope filters: sessionId, agentId, userId, crossSession.", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, projectId: { type: "string" }, limit: { type: "number" }, weights: { type: "object", properties: { bm25: { type: "number" }, semantic: { type: "number" }, graph: { type: "number" } } }, tiers: { type: "array", items: { type: "string", enum: ["core", "archival", "recall"] } }, entity_types: { type: "array", items: { type: "string" } }, relation_types: { type: "array", items: { type: "string" } }, valid_at: { type: "string", description: "Point-in-time query (ISO 8601)" }, sessionId: { type: "string", description: "Filter by specific session" }, agentId: { type: "string", description: "Filter by agent identity" }, userId: { type: "string", description: "Filter by user identity" }, crossSession: { type: "boolean", description: "Aggregate across sessions for user-level memory" } }, required: ["query"] } },
+      { name: "cross_session_recall", description: "Aggregate recall across sessions for a user (cross-session user memory).", inputSchema: { type: "object", properties: { query: { type: "string" }, bankId: { type: "string" }, userId: { type: "string" }, projectId: { type: "string" }, agentId: { type: "string" }, memoryTier: { type: "string", enum: ["core", "archival", "recall"] }, limit: { type: "number" } }, required: ["query", "userId"] } },
+      { name: "get_entity", description: "Get entity with all facts, relationships, and temporal evolution.", inputSchema: { type: "object", properties: { entity_id: { type: "string" }, bankId: { type: "string" }, include_relationships: { type: "boolean" }, hops: { type: "number" } }, required: ["entity_id"] } },
+      { name: "get_relationships", description: "Get relationships for entity/entities with filters.", inputSchema: { type: "object", properties: { entity_ids: { type: "array", items: { type: "string" } }, bankId: { type: "string" }, relation_types: { type: "array", items: { type: "string" } }, valid_at: { type: "string" } }, required: ["entity_ids"] } },
+      { name: "save_checkpoint", description: "Save full agent state for deterministic replay.", inputSchema: { type: "object", properties: { session_id: { type: "string" }, turn_number: { type: "number" }, state: { type: "object" }, bankId: { type: "string" }, projectId: { type: "string" } }, required: ["session_id", "turn_number", "state"] } },
+      { name: "load_checkpoint", description: "Load agent state from checkpoint.", inputSchema: { type: "object", properties: { session_id: { type: "string" }, turn_number: { type: "number" }, bankId: { type: "string" }, projectId: { type: "string" } }, required: ["session_id", "turn_number"] } },
     ],
   }));
 
@@ -408,8 +415,17 @@ function createMcpServer(): Server {
     if (name === "recall") {
       if (!pool) return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
       const bankId = String(a.bankId ?? "default");
+      const projectId = String(a.projectId ?? "default");
+      const tenantId = process.env.APEX_AUDIT_TENANT_ID ?? "sandbox-tenant";
       const limit = Math.max(1, Math.min(Number(a.limit ?? 10), 50));
       const rawQuery = String(a.query ?? "");
+      // Hierarchical scope filters
+      const sessionId = a.sessionId ? String(a.sessionId) : undefined;
+      const agentId = a.agentId ? String(a.agentId) : undefined;
+      const userId = a.userId ? String(a.userId) : undefined;
+      const memoryTier = a.memoryTier ? String(a.memoryTier) : undefined;
+      const crossSession = a.crossSession === true;
+      
       // Resolve temporal bounds: explicit params first, then auto-detect from query text.
       let startDate = a.start_date ? new Date(String(a.start_date)) : undefined;
       let endDate = a.end_date ? new Date(String(a.end_date)) : undefined;
@@ -419,35 +435,54 @@ function createMcpServer(): Server {
         if (parsed.length > 0) {
           const ref = parsed[0];
           startDate = ref.start.date();
-          // chrono-node often leaves ref.end undefined for relative references
-          // (e.g., "October", "yesterday", "last week"). Falling back to startDate
-          // creates a zero-width window that never matches. Use start + 24h instead.
           endDate = ref.end ? ref.end.date() : new Date(startDate.getTime() + 86_400_000);
           temporalTrace = `auto-detected "${ref.text}" → ${startDate.toISOString()}..${endDate?.toISOString() ?? startDate.toISOString()}`;
         }
       }
       try {
-        let sql = `SELECT id, bank_id, claim, confidence, created_at, project_id, metadata FROM facts WHERE bank_id = $1`;
-        const params: any[] = [bankId];
-        let paramIdx = 2;
+        let whereClause = `WHERE f.tenant_id = $1 AND f.bank_id = $2 AND f.project_id = $3`;
+        const params: any[] = [tenantId, bankId, projectId];
+        let paramIdx = 4;
+
+        if (sessionId && !crossSession) {
+          whereClause += ` AND f.session_id = $${paramIdx++}`;
+          params.push(sessionId);
+        }
+        if (agentId) {
+          whereClause += ` AND f.agent_id = $${paramIdx++}`;
+          params.push(agentId);
+        }
+        if (userId) {
+          whereClause += ` AND f.user_id = $${paramIdx++}`;
+          params.push(userId);
+        }
+        if (memoryTier) {
+          whereClause += ` AND f.memory_tier = $${paramIdx++}`;
+          params.push(memoryTier);
+        }
         if (startDate && !isNaN(startDate.getTime())) {
-          sql += ` AND created_at >= $${paramIdx++}`;
+          whereClause += ` AND f.created_at >= $${paramIdx++}`;
           params.push(startDate.toISOString());
         }
         if (endDate && !isNaN(endDate.getTime())) {
-          sql += ` AND created_at < $${paramIdx++}`;
+          whereClause += ` AND f.created_at < $${paramIdx++}`;
           params.push(endDate.toISOString());
         }
-        sql += ` ORDER BY created_at DESC LIMIT $${paramIdx++}`;
+        // Soft delete filter
+        whereClause += ` AND NOT EXISTS (SELECT 1 FROM deleted_facts d WHERE d.tenant_id = f.tenant_id AND d.bank_id = f.bank_id AND d.fact_id = f.id)`;
+
+        const selectClause = `SELECT f.id, f.bank_id, f.claim, f.confidence, f.created_at, f.project_id, f.metadata, f.entity, f.category, f.importance, f.occurrences, f.session_id, f.agent_id, f.user_id, f.memory_tier, f.entity_ids`;
+        const sql = `${selectClause} FROM facts f ${whereClause} ORDER BY f.importance DESC LIMIT $${paramIdx++}`;
         params.push(limit);
+
         const result = await pool.query(sql, params);
         const facts = result.rows.map(rowToFact);
         if (facts.length === 0) {
-          const traceMsg = temporalTrace === "none" ? "no facts in bank" : `${temporalTrace}; no facts matched`;
-          return { content: [{ type: "text", text: JSON.stringify({ facts: [], trace: traceMsg, bankId }) }] };
+          const traceMsg = temporalTrace === "none" ? "no facts matched scope" : `${temporalTrace}; no facts matched`;
+          return { content: [{ type: "text", text: JSON.stringify({ facts: [], trace: traceMsg, bankId, scope: { sessionId, agentId, userId, memoryTier, crossSession } }) }] };
         }
         const { facts: selected, trace } = hybridRecall(facts, rawQuery, limit);
-        return { content: [{ type: "text", text: JSON.stringify({ facts: selected, trace: `${trace} · ${temporalTrace}`, bankId }) }] };
+        return { content: [{ type: "text", text: JSON.stringify({ facts: selected, trace: `${trace} · ${temporalTrace}`, bankId, scope: { sessionId, agentId, userId, memoryTier, crossSession } }) }] };
       } catch (err) {
         // Fallback to simple SQL if hybrid fails
         const fallback = await pool.query(
@@ -612,6 +647,391 @@ function createMcpServer(): Server {
       );
       return { content: [{ type: "text", text: JSON.stringify(result.rows) }] };
     }
+    
+    // --- NEW: Temporal Knowledge Graph Tools ---
+    if (name === "search_graph") {
+      if (!pool) return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+      const bankId = String(a.bankId ?? "default");
+      const projectId = String(a.projectId ?? "default");
+      const tenantId = process.env.APEX_AUDIT_TENANT_ID ?? "sandbox-tenant";
+      const query = String(a.query ?? "");
+      const limit = Math.max(1, Math.min(Number(a.limit ?? 15), 50));
+      const weights = a.weights as { bm25?: number; semantic?: number; graph?: number } ?? { bm25: 1.0, semantic: 1.0, graph: 0.5 };
+      const wSemantic = weights.semantic ?? 1.0;
+      const wBm25 = weights.bm25 ?? 1.0;
+      const wGraph = weights.graph ?? 0.5;
+      const tiers = (a.tiers as string[] ?? ["core", "archival"]) as ("core" | "archival" | "recall")[];
+      const entityTypes = a.entity_types as string[] ?? [];
+      const relationTypes = a.relation_types as string[] ?? [];
+      const validAt = a.valid_at ? new Date(String(a.valid_at)) : new Date();
+      // Hierarchical scope filters
+      const sessionId = a.sessionId ? String(a.sessionId) : undefined;
+      const agentId = a.agentId ? String(a.agentId) : undefined;
+      const userId = a.userId ? String(a.userId) : undefined;
+      const crossSession = a.crossSession === true;
+      
+      try {
+        // 1. Get facts with hierarchical scope filtering
+        let factsSql = `
+          SELECT f.id, f.entity, f.category, f.claim, f.confidence, f.importance, f.occurrences, 
+                 f.session_id, f.agent_id, f.user_id, f.memory_tier, f.entity_ids, f.created_at
+          FROM facts f
+          WHERE f.tenant_id = $1 AND f.bank_id = $2 AND f.project_id = $3
+            AND f.memory_tier = ANY($4)
+        `;
+        const factsParams: any[] = [tenantId, bankId, projectId, tiers];
+        let paramIdx = 5;
+
+        if (sessionId && !crossSession) {
+          factsSql += ` AND f.session_id = $${paramIdx++}`;
+          factsParams.push(sessionId);
+        }
+        if (agentId) {
+          factsSql += ` AND f.agent_id = $${paramIdx++}`;
+          factsParams.push(agentId);
+        }
+        if (userId) {
+          factsSql += ` AND f.user_id = $${paramIdx++}`;
+          factsParams.push(userId);
+        }
+        factsSql += ` AND NOT EXISTS (SELECT 1 FROM deleted_facts d WHERE d.tenant_id = f.tenant_id AND d.bank_id = f.bank_id AND d.fact_id = f.id)`;
+        
+        const factsResult = await pool.query(factsSql, factsParams);
+        
+        // 2. Get entities (optionally filtered by type)
+        let entitiesSql = `SELECT * FROM kg_entities WHERE tenant_id = $1 AND bank_id = $2 AND project_id = $3`;
+        const entitiesParams = [tenantId, bankId, projectId];
+        if (entityTypes.length > 0) {
+          entitiesSql += ` AND type = ANY($${entitiesParams.length + 1})`;
+          entitiesParams.push(entityTypes as unknown as string);
+        }
+        const entitiesResult = await pool.query(entitiesSql, entitiesParams);
+        
+        // 3. Get relationships (optionally filtered by type and temporal validity)
+        let relsSql = `
+          SELECT r.*, se.name as source_name, se.type as source_type, te.name as target_name, te.type as target_type
+          FROM kg_relationships r
+          JOIN kg_entities se ON se.id = r.source_entity_id
+          JOIN kg_entities te ON te.id = r.target_entity_id
+          WHERE r.tenant_id = $1 AND r.bank_id = $2 AND r.project_id = $3
+            AND r.valid_at <= $4
+            AND (r.invalid_at IS NULL OR r.invalid_at > $4)
+        `;
+        const relsParams = [tenantId, bankId, projectId, validAt.toISOString()];
+        if (relationTypes.length > 0) {
+          relsSql += ` AND r.relation_type = ANY($${relsParams.length + 1})`;
+          relsParams.push(relationTypes as unknown as string);
+        }
+        const relsResult = await pool.query(relsSql, relsParams);
+        
+        // 4. Hybrid scoring (BM25 + semantic + graph)
+        const facts = factsResult.rows.map((row: any) => ({
+          id: row.id,
+          entity: row.entity,
+          category: row.category,
+          content: row.claim,
+          confidence: row.confidence,
+          importance: row.importance,
+          occurrences: row.occurrences,
+          session_id: row.session_id,
+          agent_id: row.agent_id,
+          user_id: row.user_id,
+          memory_tier: row.memory_tier,
+          entity_ids: row.entity_ids,
+          created_at: row.created_at,
+          text: row.claim,
+        }));
+        
+        const entities = entitiesResult.rows.map((row: any) => ({
+          id: row.id,
+          name: row.name,
+          type: row.type,
+          description: row.description,
+          confidence: row.confidence,
+          importance: row.importance,
+        }));
+        
+        const relationships = relsResult.rows.map((row: any) => ({
+          id: row.id,
+          source_entity_id: row.source_entity_id,
+          target_entity_id: row.target_entity_id,
+          relation_type: row.relation_type,
+          valid_at: row.valid_at,
+          invalid_at: row.invalid_at,
+          confidence: row.confidence,
+          source_name: row.source_name,
+          target_name: row.target_name,
+        }));
+        
+        // Simple hybrid scoring
+        const qEmb = embed(query);
+        const bm25 = buildBm25(facts.map((f: any) => f.text));
+        const qTokens = new Set(tokenize(query));
+        
+        const scored = facts.map((f: any, i: number) => {
+          const sem = cosine(qEmb, embed(f.text));
+          const kw = bm25(i, query);
+          let graphBoost = 1;
+          // Graph boost: if fact's entities are connected to query entities
+          const factEntityIds = f.entity_ids ?? [];
+          if (factEntityIds.length > 0) {
+            const connected = relationships.filter((r: any) => 
+              factEntityIds.includes(r.source_entity_id) || factEntityIds.includes(r.target_entity_id)
+            ).length;
+            if (connected > 0) graphBoost = 1 + connected * 0.1;
+          }
+          const entityOverlap = f.entity_ids?.filter((e: string) => {
+            const ent = entities.find((en: any) => en.id === e);
+            return ent && qTokens.has(ent.name.toLowerCase());
+          }).length ?? 0;
+          const entityBoost = entityOverlap > 0 ? 1 + entityOverlap * 0.2 : 1;
+          const recency = 1 - Math.min(Math.max(Date.now() - new Date(f.created_at).getTime(), 0) / (365 * 24 * 3600 * 1000), 1);
+          const base = sem * wSemantic + kw * wBm25 + recency * 0.2;
+          return { f, score: base * entityBoost * graphBoost, sem, kw, entityBoost, graphBoost };
+        });
+        
+        const ranked = scored.sort((a: any, b: any) => b.score - a.score);
+        const selected: any[] = [];
+        let used = 0;
+        const maxTokens = limit * 100;
+        for (const s of ranked) {
+          if (selected.length >= limit) break;
+          if (used + (s.f.text.length / 4) > maxTokens && selected.length > 0) continue;
+          selected.push(s.f);
+          used += s.f.text.length / 4;
+        }
+        if (selected.length === 0 && ranked.length > 0) selected.push(ranked[0].f);
+        
+        return { content: [{ type: "text", text: JSON.stringify({ 
+          facts: selected, 
+          entities: entities.slice(0, 20),
+          relationships: relationships.slice(0, 20),
+          trace: `hybrid: semantic(${wSemantic})+bm25(${wBm25})+graph(${wGraph}), ${facts.length} facts, ${entities.length} entities, ${relationships.length} rels, ${selected.length} selected`,
+          scope: { sessionId, agentId, userId, crossSession, tiers }
+        }) }] };
+      } catch (err) {
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+      }
+    }
+    
+    if (name === "get_entity") {
+      if (!pool) return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+      const entityId = String(a.entity_id);
+      const bankId = String(a.bankId ?? "default");
+      const tenantId = process.env.APEX_AUDIT_TENANT_ID ?? "sandbox-tenant";
+      const includeRels = a.include_relationships !== false;
+      const hops = Math.max(1, Math.min(Number(a.hops ?? 1), 2));
+      // Hierarchical scope filters for facts
+      const sessionId = a.sessionId ? String(a.sessionId) : undefined;
+      const agentId = a.agentId ? String(a.agentId) : undefined;
+      const userId = a.userId ? String(a.userId) : undefined;
+      const memoryTier = a.memoryTier ? String(a.memoryTier) : undefined;
+      
+      try {
+        // Get entity
+        const entityResult = await pool.query(
+          `SELECT * FROM kg_entities WHERE id = $1 AND tenant_id = $2`,
+          [entityId, tenantId]
+        );
+        if (entityResult.rows.length === 0) {
+          return { content: [{ type: "text", text: JSON.stringify({ entity: null, error: "Not found" }) }] };
+        }
+        const entity = entityResult.rows[0];
+        
+        // Get facts linked to this entity with hierarchical scope filtering
+        let factsSql = `
+          SELECT f.id, f.entity, f.category, f.claim, f.confidence, f.importance, f.occurrences, f.memory_tier, f.created_at,
+                 f.session_id, f.agent_id, f.user_id, f.entity_ids
+          FROM facts f
+          WHERE f.tenant_id = $1 AND f.bank_id = $2 AND $3 = ANY(f.entity_ids)
+        `;
+        const factsParams: any[] = [tenantId, bankId, entityId];
+        let paramIdx = 4;
+
+        if (sessionId) {
+          factsSql += ` AND f.session_id = $${paramIdx++}`;
+          factsParams.push(sessionId);
+        }
+        if (agentId) {
+          factsSql += ` AND f.agent_id = $${paramIdx++}`;
+          factsParams.push(agentId);
+        }
+        if (userId) {
+          factsSql += ` AND f.user_id = $${paramIdx++}`;
+          factsParams.push(userId);
+        }
+        if (memoryTier) {
+          factsSql += ` AND f.memory_tier = $${paramIdx++}`;
+          factsParams.push(memoryTier);
+        }
+        factsSql += ` ORDER BY f.importance DESC LIMIT 20`;
+        
+        const factsResult = await pool.query(factsSql, factsParams);
+        
+        let relationships: any[] = [];
+        if (includeRels) {
+          // Get relationships within N hops
+          const relsResult = await pool.query(
+            `WITH RECURSIVE rel_hops AS (
+              SELECT r.*, 1 as hop
+              FROM kg_relationships r
+              WHERE r.tenant_id = $1 AND (r.source_entity_id = $2 OR r.target_entity_id = $2)
+              UNION ALL
+              SELECT r.*, rh.hop + 1
+              FROM kg_relationships r
+              JOIN rel_hops rh ON (r.source_entity_id = rh.target_entity_id OR r.target_entity_id = rh.source_entity_id)
+              WHERE r.tenant_id = $1 AND rh.hop < $3
+            )
+            SELECT DISTINCT ON (r.id) r.*, se.name as source_name, se.type as source_type, te.name as target_name, te.type as target_type
+            FROM rel_hops r
+            JOIN kg_entities se ON se.id = r.source_entity_id
+            JOIN kg_entities te ON te.id = r.target_entity_id
+            WHERE r.tenant_id = $1`,
+            [tenantId, entityId, hops]
+          );
+          relationships = relsResult.rows;
+        }
+        
+        return { content: [{ type: "text", text: JSON.stringify({ entity, facts: factsResult.rows, relationships, scope: { sessionId, agentId, userId, memoryTier } }) }] };
+      } catch (err) {
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+      }
+    }
+    
+    if (name === "get_relationships") {
+      if (!pool) return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+      const entityIds = (a.entity_ids as string[]) ?? [];
+      const bankId = String(a.bankId ?? "default");
+      const tenantId = process.env.APEX_AUDIT_TENANT_ID ?? "sandbox-tenant";
+      const relationTypes = a.relation_types as string[] ?? [];
+      const validAt = a.valid_at ? new Date(String(a.valid_at)) : new Date();
+      
+      if (entityIds.length === 0) {
+        return { content: [{ type: "text", text: JSON.stringify({ relationships: [], error: "entity_ids required" }) }] };
+      }
+      
+      try {
+        let sql = `
+          SELECT r.*, se.name as source_name, se.type as source_type, te.name as target_name, te.type as target_type
+          FROM kg_relationships r
+          JOIN kg_entities se ON se.id = r.source_entity_id
+          JOIN kg_entities te ON te.id = r.target_entity_id
+          WHERE r.tenant_id = $1
+            AND (r.source_entity_id = ANY($2) OR r.target_entity_id = ANY($2))
+            AND r.valid_at <= $3
+            AND (r.invalid_at IS NULL OR r.invalid_at > $3)
+        `;
+        const params = [tenantId, entityIds, validAt.toISOString()];
+        if (relationTypes.length > 0) {
+          sql += ` AND r.relation_type = ANY($${params.length + 1})`;
+          params.push(relationTypes);
+        }
+        sql += ` ORDER BY r.valid_at DESC LIMIT 50`;
+        
+        const result = await pool.query(sql, params);
+        return { content: [{ type: "text", text: JSON.stringify({ relationships: result.rows }) }] };
+      } catch (err) {
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+      }
+    }
+    
+    if (name === "save_checkpoint") {
+      if (!pool) return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+      const sessionId = String(a.session_id);
+      const turnNumber = Math.max(1, Number(a.turn_number));
+      const state = a.state;
+      const bankId = String(a.bankId ?? "default");
+      const projectId = String(a.projectId ?? "default");
+      const tenantId = process.env.APEX_AUDIT_TENANT_ID ?? "sandbox-tenant";
+      
+      try {
+        await pool.query(
+          `INSERT INTO checkpoints (tenant_id, bank_id, project_id, session_id, turn_number, state_json)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (tenant_id, bank_id, project_id, session_id, turn_number)
+           DO UPDATE SET state_json = EXCLUDED.state_json`,
+          [tenantId, bankId, projectId, sessionId, turnNumber, JSON.stringify(state)]
+        );
+        return { content: [{ type: "text", text: JSON.stringify({ ok: true, sessionId, turnNumber }) }] };
+      } catch (err) {
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+      }
+    }
+    
+    if (name === "load_checkpoint") {
+      if (!pool) return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+      const sessionId = String(a.session_id);
+      const turnNumber = Math.max(1, Number(a.turn_number));
+      const bankId = String(a.bankId ?? "default");
+      const projectId = String(a.projectId ?? "default");
+      const tenantId = process.env.APEX_AUDIT_TENANT_ID ?? "sandbox-tenant";
+      
+      try {
+        const result = await pool.query(
+          `SELECT state_json FROM checkpoints
+           WHERE tenant_id = $1 AND bank_id = $2 AND project_id = $3 AND session_id = $4 AND turn_number = $5`,
+          [tenantId, bankId, projectId, sessionId, turnNumber]
+        );
+        return { content: [{ type: "text", text: JSON.stringify({ state: result.rows[0]?.state_json ?? null, sessionId, turnNumber }) }] };
+      } catch (err) {
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+      }
+    }
+    
+    if (name === "cross_session_recall") {
+      if (!pool) return { content: [{ type: "text", text: "PostgreSQL not configured." }] };
+      const bankId = String(a.bankId ?? "default");
+      const userId = String(a.userId);
+      const projectId = a.projectId ? String(a.projectId) : undefined;
+      const agentId = a.agentId ? String(a.agentId) : undefined;
+      const memoryTier = a.memoryTier ? String(a.memoryTier) : undefined;
+      const tenantId = process.env.APEX_AUDIT_TENANT_ID ?? "sandbox-tenant";
+      const limit = Math.max(1, Math.min(Number(a.limit ?? 15), 50));
+      const query = String(a.query ?? "");
+      
+      if (!userId) {
+        return { content: [{ type: "text", text: JSON.stringify({ facts: [], error: "userId is required" }) }] };
+      }
+      
+      try {
+        let whereClause = `WHERE f.tenant_id = $1 AND f.bank_id = $2 AND f.user_id = $3`;
+        const params: any[] = [tenantId, bankId, userId];
+        let paramIdx = 4;
+
+        if (projectId) {
+          whereClause += ` AND f.project_id = $${paramIdx++}`;
+          params.push(projectId);
+        }
+        if (agentId) {
+          whereClause += ` AND f.agent_id = $${paramIdx++}`;
+          params.push(agentId);
+        }
+        if (memoryTier) {
+          whereClause += ` AND f.memory_tier = $${paramIdx++}`;
+          params.push(memoryTier);
+        }
+        // Note: NO session_id filter - this IS cross-session aggregation
+
+        whereClause += ` AND NOT EXISTS (SELECT 1 FROM deleted_facts d WHERE d.tenant_id = f.tenant_id AND d.bank_id = f.bank_id AND d.fact_id = f.id)`;
+
+        const selectClause = `SELECT f.id, f.bank_id, f.claim, f.confidence, f.created_at, f.project_id, f.metadata, f.entity, f.category, f.importance, f.occurrences, f.session_id, f.agent_id, f.user_id, f.memory_tier, f.entity_ids`;
+        const sql = `${selectClause} FROM facts f ${whereClause} ORDER BY f.importance DESC LIMIT $${paramIdx++}`;
+        params.push(limit);
+
+        const result = await pool.query(sql, params);
+        const facts = result.rows.map(rowToFact);
+        
+        if (facts.length === 0) {
+          return { content: [{ type: "text", text: JSON.stringify({ facts: [], trace: "no facts matched cross-session query", bankId, userId }) }] };
+        }
+        
+        const { facts: selected, trace } = hybridRecall(facts, query, limit);
+        return { content: [{ type: "text", text: JSON.stringify({ facts: selected, trace: `${trace} · cross-session`, bankId, userId, scope: { projectId, agentId, memoryTier, crossSession: true } }) }] };
+      } catch (err) {
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+      }
+    }
+    
     return { content: [{ type: "text", text: `Unknown tool: ${name}` }] };
   } catch (err) {
     return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };

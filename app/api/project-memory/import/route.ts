@@ -10,12 +10,27 @@ import { recordCapture, getCaptureStatus } from '@/lib/runtime/capture-status';
 import { redactIncoming } from '@/lib/server/redaction';
 import { getPgPool, ensureSchema } from '@/lib/server/pg-client';
 import { bankIdForCwd, findBankForCwd } from '@/lib/server/hermes-push';
-import { distillSession } from '@/lib/engine/distillation';
-import { saveDistilledFacts } from '@/lib/server/pg-lifecycle';
+import { distillSession, extractGraphFromSession } from '@/lib/engine/distillation';
+import { saveDistilledFacts, saveGraphExtraction } from '@/lib/server/pg-lifecycle';
 
 const platforms = ['codex', 'hermes', 'openai-api', 'chatgpt', 'claude', 'gemini', 'cursor', 'terminal', 'opencode', 'vscode', 'browser'] as const;
 const MessageSchema = z.record(z.string(), z.unknown());
-const EnvelopeSchema = z.object({ tenantId: z.string().min(1), bankId: z.string().min(1), projectId: z.string().min(1).optional(), workspaceId: z.string().min(1).optional(), workspacePath: z.string().min(1).optional(), platform: z.enum(platforms), conversationId: z.string().min(1), exportedAt: z.string().datetime(), sourceReference: z.string().min(1), messages: z.array(MessageSchema).min(1) }).strict();
+const EnvelopeSchema = z.object({ 
+  tenantId: z.string().min(1), 
+  bankId: z.string().min(1), 
+  projectId: z.string().min(1).optional(), 
+  workspaceId: z.string().min(1).optional(), 
+  workspacePath: z.string().min(1).optional(), 
+  platform: z.enum(platforms), 
+  conversationId: z.string().min(1), 
+  exportedAt: z.string().datetime(), 
+  sourceReference: z.string().min(1), 
+  messages: z.array(MessageSchema).min(1),
+  // Hierarchical scopes for cross-session memory
+  sessionId: z.string().optional(),
+  agentId: z.string().optional(),
+  userId: z.string().optional(),
+}).strict();
 
 export async function POST(request: Request) {
   try {
@@ -113,6 +128,7 @@ export async function POST(request: Request) {
     // reads canonical distilled `facts`, while project-memory import persists
     // source events/project-memory records. Distill accepted conversation content
     // into `facts` (idempotent via factIdFor upsert) so backfill/import recall works.
+    // Enhanced: now extracts entities and relationships for Temporal Knowledge Graph.
     try {
       const pool = getPgPool();
       if (pool && accepted > 0) {
@@ -127,17 +143,26 @@ export async function POST(request: Request) {
         if (lines.length > 0) {
           const findings = lines.map((l) => l.slice(0, MAX_FINDING_CHARS));
           const task = `${String(input.platform)} import: ${String(input.conversationId)} (${String(input.sourceReference)}). ${findings[0]?.slice(0, 160) ?? ''}`.slice(0, 500);
-          const distilled = distillSession({
+          
+          // Use new graph extraction (entities + relationships + facts)
+          const extraction = await extractGraphFromSession({
             task,
             events: findings.map((content) => ({ type: 'FILE_VIEWED' as const, file: String(input.workspacePath ?? input.projectId ?? 'import'), timestamp: Date.now(), content })),
             findings,
             resolution: '',
+            sessionId: input.sessionId ?? input.conversationId,
+            agentId: input.agentId ?? input.platform,
+            userId: input.userId ?? input.workspacePath,
           });
-          const stored = distilled.map((d) => ({
-            ...d,
-            provenance: { source: `import:${String(input.platform)}`, turnId: String(input.conversationId), createdAt: Date.now() } as any,
-          }));
-          await saveDistilledFacts(pool, tenantId, resolvedBankId, stored as any);
+          
+          // Save with graph (entities + relationships)
+          const projectId = resolvedProjectId ?? input.projectId ?? 'default';
+          // Cast facts to StoredFact[] (includes optional provenance) since saveGraphExtraction expects it
+          const extractionWithStoredFacts = {
+            ...extraction,
+            facts: extraction.facts as import('@/lib/server/pg-lifecycle').StoredFact[],
+          };
+          await saveGraphExtraction(pool, tenantId, resolvedBankId, projectId, extractionWithStoredFacts, input.conversationId);
         }
       }
     } catch (distillError) {

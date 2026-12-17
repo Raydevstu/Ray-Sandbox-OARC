@@ -99,16 +99,70 @@ export async function POST(request: Request) {
         await ensureSchema();
         const tenantId = String(resolved.tenantId ?? 'sandbox-tenant');
         const bankId = String(resolved.bankId ?? 'default');
+        const projectId = String(resolved.projectId ?? 'default');
         const query = String(body?.query ?? '');
         const limit = typeof body?.limit === 'number' ? body.limit : (typeof body?.maxTokens === 'number' ? Math.floor(body.maxTokens / 100) : 20);
-        const { rows } = await pool.query(
-          `SELECT f.entity, f.category, f.claim AS content, f.confidence, f.importance, f.occurrences
-           FROM facts f WHERE f.tenant_id = $1 AND f.bank_id = $2
-             AND NOT EXISTS (SELECT 1 FROM deleted_facts d WHERE d.tenant_id = f.tenant_id AND d.bank_id = f.bank_id AND d.fact_id = f.id)
-           ORDER BY f.importance DESC LIMIT 200`,
-          [tenantId, bankId]
-        );
-        const ranked = rankBankFacts(query, rows as never[], limit);
+        
+        // Hierarchical scope filters
+        const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : undefined;
+        const agentId = typeof body?.agentId === 'string' ? body.agentId : undefined;
+        const userId = typeof body?.userId === 'string' ? body.userId : undefined;
+        const memoryTier = typeof body?.memoryTier === 'string' ? body.memoryTier : undefined;
+        const crossSession = body?.crossSession === true; // Aggregate across sessions for user
+
+        // Build dynamic WHERE clause for hierarchical scopes
+        let whereClause = `WHERE f.tenant_id = $1 AND f.bank_id = $2 AND f.project_id = $3`;
+        const params: any[] = [tenantId, bankId, projectId];
+        let paramIdx = 4;
+
+        if (sessionId) {
+          whereClause += ` AND f.session_id = $${paramIdx++}`;
+          params.push(sessionId);
+        }
+        if (agentId) {
+          whereClause += ` AND f.agent_id = $${paramIdx++}`;
+          params.push(agentId);
+        }
+        if (userId) {
+          whereClause += ` AND f.user_id = $${paramIdx++}`;
+          params.push(userId);
+        }
+        if (memoryTier) {
+          whereClause += ` AND f.memory_tier = $${paramIdx++}`;
+          params.push(memoryTier);
+        }
+        // crossSession=true means we DON'T filter by session_id, but we DO filter by user_id if provided
+        // This enables cross-session user memory aggregation
+
+        // Soft delete filter
+        whereClause += ` AND NOT EXISTS (SELECT 1 FROM deleted_facts d WHERE d.tenant_id = f.tenant_id AND d.bank_id = f.bank_id AND d.fact_id = f.id)`;
+
+        // Select with hierarchical scope columns
+        const selectClause = `SELECT f.id, f.entity, f.category, f.claim AS content, f.confidence, f.importance, f.occurrences, 
+                                    f.session_id, f.agent_id, f.user_id, f.memory_tier, f.entity_ids, f.created_at`;
+        
+        const sql = `${selectClause} FROM facts f ${whereClause} ORDER BY f.importance DESC LIMIT 200`;
+        
+        const { rows } = await pool.query(sql, params);
+        
+        const facts = rows.map((r) => ({
+          id: r.id,
+          entity: r.entity ?? "general",
+          category: r.category ?? "workflow",
+          content: r.content,
+          confidence: Number(r.confidence),
+          importance: Number(r.importance ?? 50),
+          occurrences: Number(r.occurrences ?? 1),
+          session_id: r.session_id,
+          agent_id: r.agent_id,
+          user_id: r.user_id,
+          memory_tier: r.memory_tier,
+          entity_ids: r.entity_ids,
+          created_at: r.created_at,
+        }));
+        
+        const ranked = rankBankFacts(query, facts, limit);
+        
         try {
           const trace = recordTrace({
             query,
@@ -121,7 +175,15 @@ export async function POST(request: Request) {
         } catch (traceError) {
           console.warn('decision trace write failed (recall unaffected):', traceError);
         }
-        return NextResponse.json({ ok: true, data: { facts: ranked, traceId: `pg-${Date.now()}` } });
+        
+        return NextResponse.json({ 
+          ok: true, 
+          data: { 
+            facts: ranked, 
+            traceId: `pg-${Date.now()}`,
+            scope: { sessionId, agentId, userId, memoryTier, crossSession }
+          } 
+        });
       } catch (pgError) {
         console.warn('PostgreSQL unavailable, falling back to localStorage:', pgError);
       }

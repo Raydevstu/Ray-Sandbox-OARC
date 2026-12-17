@@ -10,6 +10,7 @@ $wanted = [ordered]@{
   'RAY_MEMORY_ENDPOINT'  = 'http://127.0.0.1:3018'
   'RAY_MEMORY_AGENT_ID'  = 'atlas'
   'RAY_MEMORY_TENANT_ID' = 'sandbox-tenant'
+  'RAY_MEMORY_BANK_ID'   = 'secondbrainog'
   'RAY_MEMORY_SCOPES'    = 'memory:read memory:write events:write'
 }
 foreach ($name in $wanted.Keys) {
@@ -28,6 +29,7 @@ $profile = [ordered]@{
   endpoint       = 'http://127.0.0.1:3018'
   tenantId       = 'sandbox-tenant'
   agentId        = 'atlas'
+  bankId         = 'secondbrainog'
   scopes         = @('memory:read', 'memory:write', 'events:write')
   killSwitch     = $false
   captureEnabled = $true

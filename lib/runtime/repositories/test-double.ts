@@ -1,4 +1,4 @@
-import type { ContextConfig, EntitySummary, EventRecord, EvidenceRecord, MemoryFactRevision, MemoryScope, OutboxRecord, Phase3DomainRecord, ProjectEvent, ProjectMemoryRecord, PromptVersion, WorkflowRun } from '../contracts';
+import type { ContextConfig, EntitySummary, EventRecord, EvidenceRecord, MemoryFactRevision, MemoryScope, HierarchicalScope, OutboxRecord, Phase3DomainRecord, ProjectEvent, ProjectMemoryRecord, PromptVersion, WorkflowRun } from '../contracts';
 import type { CanonicalRepository, Job, Projection, Snapshot, MemoryPolicyRecord } from './interfaces';
 import type { GraphConflictRecord, GraphEdge, GraphEntity } from '../typed-graph';
 import type { ControlledBenchmarkRun } from '../benchmark-contract';
@@ -34,8 +34,19 @@ export class TestRepository implements CanonicalRepository {
   private check(scope: MemoryScope) { if (scope.tenantId !== this.tenantId || !scope.bankId) throw new Error('scope denied'); }
   async appendEvidence(record: EvidenceRecord) { this.check(record); this.evidence.push({ ...record }); }
   async appendRevision(record: MemoryFactRevision) { this.check(record); this.facts.push({ ...record, evidenceIds: [...record.evidenceIds] }); }
-  async findFacts(scope: MemoryScope & Readonly<{ projectId?: string }>) { this.check(scope); return this.facts.filter((fact) => fact.tenantId === scope.tenantId && fact.bankId === scope.bankId && (!scope.projectId || fact.projectId === scope.projectId) && !this.deleted.has(fact.id)).map((fact) => ({ ...fact, evidenceIds: [...fact.evidenceIds] })); }
-  async searchFacts(scope: MemoryScope & Readonly<{ projectId?: string }>, queryTerms: readonly string[], limit: number) { const facts = await this.findFacts(scope); return facts.filter((fact) => queryTerms.some((term) => fact.claim.toLowerCase().includes(term.toLowerCase()))).slice(0, Math.max(1, limit)); }
+  async findFacts(scope: MemoryScope & HierarchicalScope & Readonly<{ projectId?: string }>) { this.check(scope); return this.facts.filter((fact) => {
+    if (fact.tenantId !== scope.tenantId) return false;
+    if (fact.bankId !== scope.bankId) return false;
+    if (scope.projectId && fact.projectId !== scope.projectId) return false;
+    if (scope.sessionId && fact.sessionId !== scope.sessionId) return false;
+    if (scope.agentId && fact.agentId !== scope.agentId) return false;
+    if (scope.userId && fact.userId !== scope.userId) return false;
+    if (scope.memoryTier && fact.memoryTier !== scope.memoryTier) return false;
+    if (this.deleted.has(fact.id)) return false;
+    return true;
+  }).map((fact) => ({ ...fact, evidenceIds: [...fact.evidenceIds] }));
+  }
+  async searchFacts(scope: MemoryScope & HierarchicalScope & Readonly<{ projectId?: string }>, queryTerms: readonly string[], limit: number) { const facts = await this.findFacts(scope); return facts.filter((fact) => queryTerms.some((term) => fact.claim.toLowerCase().includes(term.toLowerCase()))).slice(0, Math.max(1, limit)); }
   async tombstoneFact(scope: MemoryScope, factId: string, _deletedAt: string) { this.check(scope); this.deleted.add(factId); }
   async listEntities(scope: MemoryScope, _limit: number): Promise<readonly EntitySummary[]> { this.check(scope); return []; }
   async appendEvent(record: EventRecord) { this.check(record); this.events.push({ ...record, payload: { ...record.payload } }); this.idempotency.set(record.id, { ...record, payload: { ...record.payload } }); }

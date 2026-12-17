@@ -1,4 +1,4 @@
-import type { ContextConfig, EntitySummary, EventRecord, EvidenceRecord, MemoryScope, MemoryFactRevision, OutboxRecord, Phase3DomainRecord, ProjectEvent, ProjectMemoryRecord, WorkflowRun } from '../contracts';
+import type { ContextConfig, EntitySummary, EventRecord, EvidenceRecord, MemoryScope, HierarchicalScope, MemoryFactRevision, OutboxRecord, Phase3DomainRecord, ProjectEvent, ProjectMemoryRecord, WorkflowRun } from '../contracts';
 import type { CanonicalRepository, Job, Projection, Snapshot, SqlExecutor, TransactionExecutor, MemoryPolicyRecord } from './interfaces';
 import type { PromptVersion } from '../contracts';
 import type { GraphConflictRecord, GraphEdge, GraphEntity } from '../typed-graph';
@@ -25,28 +25,87 @@ export class PostgresRepository implements CanonicalRepository {
   async correctMemoryAtomic(revision: MemoryFactRevision, event: EventRecord, outbox: OutboxRecord, workflow?: WorkflowRun) { this.assertScope(revision); this.assertScope(event); this.assertScope(outbox); await this.transaction(async (execute) => { await execute('INSERT INTO facts (id, tenant_id, bank_id, project_id, revision, claim, confidence, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [revision.id, revision.tenantId, revision.bankId, revision.projectId ?? null, revision.revision, revision.claim, revision.confidence, revision.createdAt]); for (const evidenceId of revision.evidenceIds) await execute('INSERT INTO fact_evidence (tenant_id, bank_id, fact_id, fact_revision, evidence_id) VALUES ($1,$2,$3,$4,$5)', [revision.tenantId, revision.bankId, revision.id, revision.revision, evidenceId]); await execute('INSERT INTO events (id, tenant_id, bank_id, type, payload, occurred_at) VALUES ($1,$2,$3,$4,$5,$6)', [event.id, event.tenantId, event.bankId, event.type, JSON.stringify(event.payload), event.occurredAt]); await execute('INSERT INTO outbox (id, tenant_id, bank_id, event_id, idempotency_key, status) VALUES ($1,$2,$3,$4,$5,$6)', [outbox.id, outbox.tenantId, outbox.bankId, outbox.eventId, outbox.idempotencyKey, outbox.status]); if (workflow) await execute('INSERT INTO workflow_runs (workflow_run_id, tenant_id, bank_id, project_id, mode, current_step, completed_steps, status, created_at, updated_at, last_event_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (tenant_id, bank_id, workflow_run_id) DO UPDATE SET current_step=EXCLUDED.current_step, completed_steps=EXCLUDED.completed_steps, status=EXCLUDED.status, updated_at=EXCLUDED.updated_at, last_event_id=EXCLUDED.last_event_id', [workflow.workflowRunId, workflow.tenantId, workflow.bankId, workflow.projectId, workflow.mode, workflow.currentStep, JSON.stringify(workflow.completedSteps), workflow.status, workflow.createdAt, workflow.updatedAt, workflow.lastEventId ?? event.id]); }); }
   async appendEvidence(record: EvidenceRecord) { this.assertScope(record); await this.execute('INSERT INTO evidence (id, tenant_id, bank_id, source, content, provenance, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)', [record.id, record.tenantId, record.bankId, record.source, record.content, record.provenance, record.createdAt]); }
   async appendRevision(record: MemoryFactRevision) { this.assertScope(record); await this.transaction(async (execute) => { await execute('INSERT INTO facts (id, tenant_id, bank_id, project_id, revision, claim, confidence, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [record.id, record.tenantId, record.bankId, record.projectId ?? null, record.revision, record.claim, record.confidence, record.createdAt]); for (const evidenceId of record.evidenceIds) await execute('INSERT INTO fact_evidence (tenant_id, bank_id, fact_id, fact_revision, evidence_id) VALUES ($1,$2,$3,$4,$5)', [record.tenantId, record.bankId, record.id, record.revision, evidenceId]); }); }
-  async findFacts(scope: MemoryScope & Readonly<{ projectId?: string }>) { this.assertScope(scope); const rows = await this.execute('SELECT f.id, f.tenant_id AS "tenantId", f.bank_id AS "bankId", f.project_id AS "projectId", f.revision, f.claim, f.confidence, f.created_at AS "createdAt", COALESCE(json_agg(fe.evidence_id) FILTER (WHERE fe.evidence_id IS NOT NULL), \'[]\') AS "evidenceIds" FROM facts f LEFT JOIN fact_evidence fe ON fe.tenant_id = f.tenant_id AND fe.bank_id = f.bank_id AND fe.fact_id = f.id AND fe.fact_revision = f.revision WHERE f.tenant_id = $1 AND f.bank_id = $2 AND ($3::text IS NULL OR f.project_id = $3) AND NOT EXISTS (SELECT 1 FROM deleted_facts d WHERE d.tenant_id = f.tenant_id AND d.bank_id = f.bank_id AND d.fact_id = f.id) GROUP BY f.id, f.tenant_id, f.bank_id, f.project_id, f.revision, f.claim, f.confidence, f.created_at ORDER BY f.revision', [scope.tenantId, scope.bankId, scope.projectId ?? null]); return rows.map((row) => ({ tenantId: String(row.tenantId), bankId: String(row.bankId), ...(row.projectId ? { projectId: String(row.projectId) } : {}), id: String(row.id), revision: Number(row.revision), claim: String(row.claim), confidence: Number(row.confidence), createdAt: String(row.createdAt), evidenceIds: Array.isArray(row.evidenceIds) ? row.evidenceIds.map(String) : JSON.parse(String(row.evidenceIds)) as string[] })); }
-  async searchFacts(scope: MemoryScope & Readonly<{ projectId?: string }>, queryTerms: readonly string[], limit: number) {
+  async findFacts(scope: MemoryScope & HierarchicalScope & Readonly<{ projectId?: string }>) { 
+    this.assertScope(scope); 
+    let whereClause = 'WHERE f.tenant_id = $1 AND f.bank_id = $2 AND ($3::text IS NULL OR f.project_id = $3)';
+    const params: any[] = [scope.tenantId, scope.bankId, scope.projectId ?? null];
+    let paramIdx = 4;
+
+    if (scope.sessionId) {
+      whereClause += ` AND f.session_id = $${paramIdx++}`;
+      params.push(scope.sessionId);
+    }
+    if (scope.agentId) {
+      whereClause += ` AND f.agent_id = $${paramIdx++}`;
+      params.push(scope.agentId);
+    }
+    if (scope.userId) {
+      whereClause += ` AND f.user_id = $${paramIdx++}`;
+      params.push(scope.userId);
+    }
+    if (scope.memoryTier) {
+      whereClause += ` AND f.memory_tier = $${paramIdx++}`;
+      params.push(scope.memoryTier);
+    }
+    // crossSession=true means we DON'T filter by session_id
+    // This enables cross-session user memory aggregation
+    
+    whereClause += ` AND NOT EXISTS (SELECT 1 FROM deleted_facts d WHERE d.tenant_id = f.tenant_id AND d.bank_id = f.bank_id AND d.fact_id = f.id)`;
+
+    const rows = await this.execute(`SELECT f.id, f.tenant_id AS "tenantId", f.bank_id AS "bankId", f.project_id AS "projectId", f.revision, f.claim, f.confidence, f.created_at AS "createdAt", f.session_id, f.agent_id, f.user_id, f.memory_tier,
+      COALESCE(json_agg(fe.evidence_id) FILTER (WHERE fe.evidence_id IS NOT NULL), '[]') AS "evidenceIds"
+      FROM facts f
+      LEFT JOIN fact_evidence fe ON fe.tenant_id = f.tenant_id AND fe.bank_id = f.bank_id AND fe.fact_id = f.id AND fe.fact_revision = f.revision
+      ${whereClause}
+      GROUP BY f.id, f.tenant_id, f.bank_id, f.project_id, f.revision, f.claim, f.confidence, f.created_at, f.session_id, f.agent_id, f.user_id, f.memory_tier
+      ORDER BY f.revision`, params);
+    return rows.map((row) => ({ tenantId: String(row.tenantId), bankId: String(row.bankId), ...(row.projectId ? { projectId: String(row.projectId) } : {}), id: String(row.id), revision: Number(row.revision), claim: String(row.claim), confidence: Number(row.confidence), createdAt: String(row.createdAt), session_id: row.session_id, agent_id: row.agent_id, user_id: row.user_id, memory_tier: row.memory_tier, evidenceIds: Array.isArray(row.evidenceIds) ? row.evidenceIds.map(String) : JSON.parse(String(row.evidenceIds)) as string[] }));
+  }
+  async searchFacts(scope: MemoryScope & HierarchicalScope & Readonly<{ projectId?: string }>, queryTerms: readonly string[], limit: number) {
     this.assertScope(scope);
     const patterns = queryTerms.filter((term) => term.trim()).map((term) => `%${term.replace(/[%_\\]/g, '\\$&')}%`);
     if (!patterns.length) return [];
+    
+    let whereClause = 'WHERE f.tenant_id = $1 AND f.bank_id = $2 AND ($3::text IS NULL OR f.project_id = $3)';
+    const params: any[] = [scope.tenantId, scope.bankId, scope.projectId ?? null];
+    let paramIdx = 4;
+
+    if (scope.sessionId && !scope.crossSession) {
+      whereClause += ` AND f.session_id = $${paramIdx++}`;
+      params.push(scope.sessionId);
+    }
+    if (scope.agentId) {
+      whereClause += ` AND f.agent_id = $${paramIdx++}`;
+      params.push(scope.agentId);
+    }
+    if (scope.userId) {
+      whereClause += ` AND f.user_id = $${paramIdx++}`;
+      params.push(scope.userId);
+    }
+    if (scope.memoryTier) {
+      whereClause += ` AND f.memory_tier = $${paramIdx++}`;
+      params.push(scope.memoryTier);
+    }
+    whereClause += ` AND f.claim ILIKE ANY($${paramIdx++}::text[])`;
+    params.push(patterns);
+    whereClause += ` AND NOT EXISTS (SELECT 1 FROM deleted_facts d WHERE d.tenant_id = f.tenant_id AND d.bank_id = f.bank_id AND d.fact_id = f.id)`;
+    params.push(Math.max(1, Math.min(100, limit)));
+
     const rows = await this.execute(`WITH candidates AS (
-      SELECT f.id, f.tenant_id, f.bank_id, f.project_id, f.revision, f.claim, f.confidence, f.created_at
+      SELECT f.id, f.tenant_id, f.bank_id, f.project_id, f.revision, f.claim, f.confidence, f.created_at, f.session_id, f.agent_id, f.user_id, f.memory_tier
       FROM facts f
-      WHERE f.tenant_id = $1 AND f.bank_id = $2 AND ($3::text IS NULL OR f.project_id = $3)
-        AND f.claim ILIKE ANY($4::text[])
-        AND NOT EXISTS (SELECT 1 FROM deleted_facts d WHERE d.tenant_id = f.tenant_id AND d.bank_id = f.bank_id AND d.fact_id = f.id)
+      ${whereClause}
       ORDER BY f.revision DESC
-      LIMIT $5
+      LIMIT $${paramIdx}
     )
     SELECT c.id, c.tenant_id AS "tenantId", c.bank_id AS "bankId", c.project_id AS "projectId", c.revision,
-      c.claim, c.confidence, c.created_at AS "createdAt",
+      c.claim, c.confidence, c.created_at AS "createdAt", c.session_id, c.agent_id, c.user_id, c.memory_tier,
       COALESCE(json_agg(fe.evidence_id) FILTER (WHERE fe.evidence_id IS NOT NULL), '[]') AS "evidenceIds"
     FROM candidates c
     LEFT JOIN fact_evidence fe ON fe.tenant_id = c.tenant_id AND fe.bank_id = c.bank_id AND fe.fact_id = c.id AND fe.fact_revision = c.revision
-    GROUP BY c.id, c.tenant_id, c.bank_id, c.project_id, c.revision, c.claim, c.confidence, c.created_at
-    ORDER BY c.revision DESC`, [scope.tenantId, scope.bankId, scope.projectId ?? null, patterns, Math.max(1, Math.min(100, limit))]);
-    return rows.map((row) => ({ tenantId: String(row.tenantId), bankId: String(row.bankId), ...(row.projectId ? { projectId: String(row.projectId) } : {}), id: String(row.id), revision: Number(row.revision), claim: String(row.claim), confidence: Number(row.confidence), createdAt: String(row.createdAt), evidenceIds: Array.isArray(row.evidenceIds) ? row.evidenceIds.map(String) : JSON.parse(String(row.evidenceIds)) as string[] }));
+    GROUP BY c.id, c.tenant_id, c.bank_id, c.project_id, c.revision, c.claim, c.confidence, c.created_at, c.session_id, c.agent_id, c.user_id, c.memory_tier
+    ORDER BY c.revision DESC`, params);
+    return rows.map((row) => ({ tenantId: String(row.tenantId), bankId: String(row.bankId), ...(row.projectId ? { projectId: String(row.projectId) } : {}), id: String(row.id), revision: Number(row.revision), claim: String(row.claim), confidence: Number(row.confidence), createdAt: String(row.createdAt), session_id: row.session_id, agent_id: row.agent_id, user_id: row.user_id, memory_tier: row.memory_tier, evidenceIds: Array.isArray(row.evidenceIds) ? row.evidenceIds.map(String) : JSON.parse(String(row.evidenceIds)) as string[] }));
   }
   async tombstoneFact(scope: MemoryScope, factId: string, deletedAt: string) { this.assertScope(scope); await this.execute('INSERT INTO deleted_facts (tenant_id, bank_id, fact_id, deleted_at) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [scope.tenantId, scope.bankId, factId, deletedAt]); }
   async listEntities(scope: MemoryScope, limit: number) { this.assertScope(scope); const rows = await this.execute('SELECT e.id, e.label, COUNT(ed.id)::int AS degree, COALESCE(array_agg(DISTINCT peer.label) FILTER (WHERE peer.id IS NOT NULL), ARRAY[]::text[]) AS "topCooccur" FROM entities e LEFT JOIN edges ed ON ed.tenant_id = e.tenant_id AND ed.bank_id = e.bank_id AND (ed.from_entity = e.id OR ed.to_entity = e.id) LEFT JOIN entities peer ON peer.tenant_id = e.tenant_id AND peer.bank_id = e.bank_id AND peer.id IN (ed.from_entity, ed.to_entity) AND peer.id <> e.id WHERE e.tenant_id = $1 AND e.bank_id = $2 GROUP BY e.id, e.label ORDER BY degree DESC LIMIT $3', [scope.tenantId, scope.bankId, limit]); return rows.map((row) => ({ id: String(row.id), label: String(row.label), degree: Number(row.degree), topCooccur: Array.isArray(row.topCooccur) ? row.topCooccur.map(String) : [] })) as readonly EntitySummary[]; }

@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import { authenticateRequest, authorize, authorizeProject } from '@/lib/runtime/auth';
 import { getCaptureStatus } from '@/lib/runtime/capture-status';
@@ -47,7 +48,10 @@ function resolveInitializeContext(principal: Awaited<ReturnType<typeof authentic
     const projectId = typeof p.projectId === 'string' ? p.projectId : principal.projectId || request.headers.get('x-dev-project-id') || registered?.projectId;
     const provider = (p.provider === 'hermes' || p.provider === 'opencode') ? p.provider : 'opencode';
     const agentId = typeof p.agentId === 'string' && p.agentId.trim() ? p.agentId : principal.subject || 'opencode-agent';
-    const conversationId = typeof p.conversationId === 'string' && p.conversationId.trim() ? p.conversationId : (opencodeSessionId || undefined);
+    const conversationId =
+      typeof p.conversationId === 'string' && p.conversationId.trim()
+        ? p.conversationId
+        : opencodeSessionId ?? randomUUID();
     const runId = typeof p.runId === 'string' && p.runId.trim() ? p.runId : undefined;
     const candidate = {
       provider,
@@ -88,6 +92,7 @@ export async function POST(request: Request) {
 
   try {
     const principal = await authenticateRequest(request, parseRuntimeConfig(process.env));
+
     if (body.method === 'initialize') {
       const context = resolveInitializeContext(principal, body.params, request);
       authorize(principal, 'memory:read', { tenantId: context.tenantId, bankId: context.bankId });

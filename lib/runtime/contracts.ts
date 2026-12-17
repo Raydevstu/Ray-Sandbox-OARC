@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 
 export type MemoryScope = { readonly tenantId: string; readonly bankId: string; readonly projectId?: string };
+export type HierarchicalScope = Readonly<{ sessionId?: string; agentId?: string; userId?: string; memoryTier?: 'core' | 'archival' | 'recall'; crossSession?: boolean }>;
 export type MemoryIdentityScope = Readonly<{ userId?: string; agentId?: string; appId?: string; runId?: string }>;
-export type MemoryFactRevision = MemoryScope & { readonly id: string; readonly revision: number; readonly claim: string; readonly confidence: number; readonly evidenceIds: readonly string[]; readonly createdAt: string };
+export type MemoryFactRevision = MemoryScope & HierarchicalScope & { readonly id: string; readonly revision: number; readonly claim: string; readonly confidence: number; readonly evidenceIds: readonly string[]; readonly createdAt: string };
 export type EvidenceRecord = MemoryScope & { readonly id: string; readonly source: string; readonly content: string; readonly provenance: string; readonly createdAt: string };
 export type EventRecord = MemoryScope & { readonly id: string; readonly type: string; readonly payload: Readonly<Record<string, unknown>>; readonly occurredAt: string };
 export type ProjectMemoryType = 'requirement' | 'decision' | 'implementation' | 'test' | 'benchmark' | 'runtime' | 'risk' | 'blocker' | 'follow_up' | 'document_reference';
@@ -14,7 +15,7 @@ export type ProjectMemoryRecord = MemoryScope & Readonly<{ id: string; projectId
 export type ConversationEvent = MemoryScope & Readonly<{ projectId: string; platform: string; conversationId: string; messageId: string; role: 'user' | 'assistant' | 'tool' | 'system'; content: string; timestamp: string; attachments?: readonly string[]; toolCalls?: readonly unknown[] }>;
 export type ProjectEvent = MemoryScope & Readonly<{ id: string; projectId: string; type: string; payload: Readonly<Record<string, unknown>>; occurredAt: string; sequence: number }>;
 export type OutboxRecord = MemoryScope & { readonly id: string; readonly eventId: string; readonly idempotencyKey: string; readonly status: 'pending' | 'published' };
-export type RetrievalRequest = MemoryScope & { readonly query: string; readonly limit?: number; readonly projectId?: string; readonly workflowRunId?: string };
+export type RetrievalRequest = MemoryScope & HierarchicalScope & { readonly query: string; readonly limit?: number; readonly projectId?: string; readonly workflowRunId?: string };
 export type RetrievalResponse = { readonly facts: readonly MemoryFactRevision[]; readonly traceId: string };
 export type WorkflowRun = MemoryScope & Readonly<{ id?: string; status: string; workflowRunId?: string; projectId?: string; mode?: 'sample' | 'real'; currentStep?: string; completedSteps?: readonly string[]; createdAt?: string; updatedAt?: string; lastEventId?: string; lastTraceId?: string }>;
 export type EntitySummary = Readonly<{ id: string; label: string; degree: number; topCooccur: readonly string[] }>;

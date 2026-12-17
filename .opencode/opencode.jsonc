@@ -1,0 +1,4 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Project-wise defaults for hindsight-memory-slice (local dev runtime)
+}

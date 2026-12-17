@@ -1,0 +1,5 @@
+.search.db
+.search.db-*
+.last-response.txt
+.last-sync
+.last-sync-hash

@@ -503,6 +503,14 @@ export async function recallPack(profile, agentId, scope, query, opts = {}) {
   if (opts.maxTokens) body.maxTokens = opts.maxTokens;
   else if (profile.recallMaxTokens) body.maxTokens = profile.recallMaxTokens;
   else body.limit = profile.recallLimit ?? 8;
+  
+  // Hierarchical scopes support
+  if (opts.sessionId) body.sessionId = opts.sessionId;
+  if (opts.agentId) body.agentId = opts.agentId;
+  if (opts.userId) body.userId = opts.userId;
+  if (opts.memoryTier) body.memoryTier = opts.memoryTier;
+  if (opts.crossSession === true) body.crossSession = true;
+  
   if (!body.bankId || !body.projectId) return null;
   const r = await postJson(
     `${profile.endpoint}/api/v1/memory/recall`,

@@ -1,4 +1,4 @@
-import type { DistilledFact } from "../engine/distillation";
+import type { DistilledFact, ExtractedEntity, ExtractedRelationship } from "../engine/distillation";
 import type { DecisionTrace } from "../engine/decision-trace";
 import type { Provenance } from "../engine/memory-lifecycle";
 
@@ -351,4 +351,219 @@ export async function deleteChatSessionFacts(
     [tenantId, bankId, ids]
   );
   return ids.length;
+}
+
+/**
+ * Upsert KG entity - returns entity ID
+ */
+export async function upsertKgEntity(
+  pool: PgPool,
+  tenantId: string,
+  bankId: string,
+  projectId: string,
+  entity: ExtractedEntity
+): Promise<string> {
+  const { rows } = await pool.query(
+    `INSERT INTO kg_entities (tenant_id, bank_id, project_id, name, type, description, confidence, importance, occurrence_count)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)
+     ON CONFLICT (tenant_id, bank_id, project_id, name, type)
+     DO UPDATE SET 
+       description = COALESCE(EXCLUDED.description, kg_entities.description),
+       confidence = GREATEST(kg_entities.confidence, EXCLUDED.confidence),
+       importance = GREATEST(kg_entities.importance, EXCLUDED.importance),
+       occurrence_count = kg_entities.occurrence_count + 1,
+       updated_at = NOW()
+     RETURNING id`,
+    [tenantId, bankId, projectId, entity.name, entity.type, entity.description ?? null, entity.confidence, entity.confidence * 50]
+  );
+  return rows[0].id;
+}
+
+/**
+ * Upsert KG relationship
+ */
+export async function upsertKgRelationship(
+  pool: PgPool,
+  tenantId: string,
+  bankId: string,
+  projectId: string,
+  rel: ExtractedRelationship,
+  sourceEntityId: string,
+  targetEntityId: string,
+  sourceSessionId?: string,
+  sourceFactIds?: string[]
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO kg_relationships (tenant_id, bank_id, project_id, source_entity_id, target_entity_id, relation_type, valid_at, confidence, metadata, source_session_id, source_fact_ids)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     ON CONFLICT DO NOTHING`,
+    [
+      tenantId, bankId, projectId,
+      sourceEntityId, targetEntityId,
+      rel.relation_type,
+      rel.valid_at,
+      rel.confidence,
+      JSON.stringify(rel.metadata ?? {}),
+      sourceSessionId ?? null,
+      sourceFactIds ?? null
+    ]
+  );
+}
+
+/**
+ * Save graph extraction results (facts + entities + relationships)
+ */
+export async function saveGraphExtraction(
+  pool: PgPool,
+  tenantId: string,
+  bankId: string,
+  projectId: string,
+  extraction: { facts: StoredFact[]; entities: ExtractedEntity[]; relationships: ExtractedRelationship[] },
+  sessionId?: string
+): Promise<{ factIds: string[]; entityIds: string[] }> {
+  await ensureScope(pool, tenantId, bankId);
+  
+  // 1. Upsert entities and build name -> id map
+  const entityIdMap = new Map<string, string>();
+  for (const entity of extraction.entities) {
+    const id = await upsertKgEntity(pool, tenantId, bankId, projectId, entity);
+    entityIdMap.set(entity.name.toLowerCase(), id);
+  }
+  
+  // 2. Save facts with entity_ids
+  const factIds: string[] = [];
+  for (const f of extraction.facts) {
+    const id = factIdFor(f.entity, f.content);
+    const entityIds = f.entity_ids?.map(e => entityIdMap.get(e.toLowerCase())).filter(Boolean) ?? [];
+    
+    await pool.query(
+      `INSERT INTO facts (id, tenant_id, bank_id, revision, entity, category, claim, confidence, importance, occurrences, created_at, session_id, agent_id, user_id, memory_tier, entity_ids)
+       VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, NOW(), $10, $11, $12, $13, $14)
+       ON CONFLICT (tenant_id, bank_id, id, revision) DO UPDATE SET 
+         claim = EXCLUDED.claim, 
+         confidence = EXCLUDED.confidence,
+         importance = EXCLUDED.importance, 
+         occurrences = EXCLUDED.occurrences,
+         entity = EXCLUDED.entity, 
+         category = EXCLUDED.category,
+         session_id = EXCLUDED.session_id,
+         agent_id = EXCLUDED.agent_id,
+         user_id = EXCLUDED.user_id,
+         memory_tier = EXCLUDED.memory_tier,
+         entity_ids = EXCLUDED.entity_ids`,
+      [
+        id, tenantId, bankId, f.entity, f.category, f.content, f.confidence, 
+        f.importance ?? 50, f.occurrences ?? 1,
+        f.session_id ?? null, f.agent_id ?? null, f.user_id ?? null,
+        f.memory_tier ?? 'archival', entityIds
+      ]
+    );
+    factIds.push(id);
+    
+    if (f.provenance) {
+      const evId = `ev-${id}`;
+      await pool.query(
+        `INSERT INTO evidence (id, tenant_id, bank_id, source, content, provenance, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW())
+         ON CONFLICT (tenant_id, bank_id, id) DO UPDATE SET source = EXCLUDED.source, provenance = EXCLUDED.provenance`,
+        [evId, tenantId, bankId, f.provenance.source, f.content.slice(0, 500), JSON.stringify(f.provenance)]
+      );
+      await pool.query(
+        `INSERT INTO fact_evidence (tenant_id, bank_id, fact_id, fact_revision, evidence_id)
+         VALUES ($1, $2, $3, 1, $4) ON CONFLICT DO NOTHING`,
+        [tenantId, bankId, id, evId]
+      );
+    }
+  }
+  
+  // 3. Upsert relationships
+  for (const rel of extraction.relationships) {
+    const sourceId = entityIdMap.get(rel.source_entity.toLowerCase());
+    const targetId = entityIdMap.get(rel.target_entity.toLowerCase());
+    if (sourceId && targetId) {
+      await upsertKgRelationship(
+        pool, tenantId, bankId, projectId, rel,
+        sourceId, targetId, sessionId, factIds
+      );
+    }
+  }
+  
+  return { factIds, entityIds: Array.from(entityIdMap.values()) };
+}
+
+/**
+ * Save checkpoint for deterministic replay
+ */
+export async function saveCheckpoint(
+  pool: PgPool,
+  tenantId: string,
+  bankId: string,
+  projectId: string,
+  sessionId: string,
+  turnNumber: number,
+  stateJson: any
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO checkpoints (tenant_id, bank_id, project_id, session_id, turn_number, state_json)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (tenant_id, bank_id, project_id, session_id, turn_number)
+     DO UPDATE SET state_json = EXCLUDED.state_json`,
+    [tenantId, bankId, projectId, sessionId, turnNumber, JSON.stringify(stateJson)]
+  );
+}
+
+/**
+ * Load checkpoint
+ */
+export async function loadCheckpoint(
+  pool: PgPool,
+  tenantId: string,
+  bankId: string,
+  projectId: string,
+  sessionId: string,
+  turnNumber: number
+): Promise<any | null> {
+  const { rows } = await pool.query(
+    `SELECT state_json FROM checkpoints
+     WHERE tenant_id = $1 AND bank_id = $2 AND project_id = $3 AND session_id = $4 AND turn_number = $5`,
+    [tenantId, bankId, projectId, sessionId, turnNumber]
+  );
+  return rows[0]?.state_json ?? null;
+}
+
+/**
+ * Create sleep job
+ */
+export async function createSleepJob(
+  pool: PgPool,
+  tenantId: string,
+  bankId: string,
+  projectId: string,
+  jobType: string,
+  inputParams: any = {}
+): Promise<string> {
+  const { rows } = await pool.query(
+    `INSERT INTO sleep_jobs (tenant_id, bank_id, project_id, job_type, status, input_params, started_at)
+     VALUES ($1, $2, $3, $4, 'running', $5, NOW())
+     RETURNING id`,
+    [tenantId, bankId, projectId, jobType, JSON.stringify(inputParams)]
+  );
+  return rows[0].id;
+}
+
+/**
+ * Complete sleep job
+ */
+export async function completeSleepJob(
+  pool: PgPool,
+  jobId: string,
+  status: 'completed' | 'failed',
+  outputSummary?: any,
+  errorMessage?: string
+): Promise<void> {
+  await pool.query(
+    `UPDATE sleep_jobs SET status = $1, output_summary = $2, error_message = $3, completed_at = NOW()
+     WHERE id = $4`,
+    [status, outputSummary ? JSON.stringify(outputSummary) : null, errorMessage ?? null, jobId]
+  );
 }

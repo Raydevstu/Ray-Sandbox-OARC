@@ -35,6 +35,31 @@ describe('developer API handler states', () => {
     expect(body.data.packed).toBeUndefined();
   });
 
+  it('supports hierarchical scope filters in recall', async () => {
+    const repository = new TestRepository('tenant-1');
+    await repository.appendRevision({ tenantId: 'tenant-1', bankId: 'bank-1', id: 'fact-1', revision: 1, claim: 'session 1 fact', confidence: 0.8, evidenceIds: ['e1'], createdAt: '2026-10-06T00:00:00.000Z', sessionId: 'session-1', userId: 'user-1', agentId: 'agent-1', memoryTier: 'archival' });
+    await repository.appendRevision({ tenantId: 'tenant-1', bankId: 'bank-1', id: 'fact-2', revision: 1, claim: 'session 2 fact', confidence: 0.8, evidenceIds: ['e2'], createdAt: '2026-10-06T00:00:00.000Z', sessionId: 'session-2', userId: 'user-1', agentId: 'agent-1', memoryTier: 'archival' });
+    
+    // Filter by session_id
+    const response1 = await createRecallHandler(repository)(request('/api/v1/memory/recall', { tenantId: 'tenant-1', bankId: 'bank-1', query: 'fact', sessionId: 'session-1' }));
+    const body1 = await response1.json();
+    expect(body1.data.facts.length).toBe(1);
+    expect(body1.data.facts[0].claim).toBe('session 1 fact');
+    expect(body1.data.scope.sessionId).toBe('session-1');
+    
+    // Filter by memoryTier
+    const response2 = await createRecallHandler(repository)(request('/api/v1/memory/recall', { tenantId: 'tenant-1', bankId: 'bank-1', query: 'fact', memoryTier: 'archival' }));
+    const body2 = await response2.json();
+    expect(body2.data.facts.length).toBe(2);
+    expect(body2.data.scope.memoryTier).toBe('archival');
+    
+    // Cross-session user memory
+    const response3 = await createRecallHandler(repository)(request('/api/v1/memory/recall', { tenantId: 'tenant-1', bankId: 'bank-1', query: 'fact', userId: 'user-1', crossSession: true }));
+    const body3 = await response3.json();
+    expect(body3.data.facts.length).toBe(2);
+    expect(body3.data.scope.crossSession).toBe(true);
+  });
+
   it('classifies invalid and scope-denied shared-handler requests', async () => {
     const repository = new TestRepository('tenant-1');
     const invalid = await createRetainHandler(repository)(request('/api/v1/memory/retain', {}));
@@ -45,3 +70,5 @@ describe('developer API handler states', () => {
     await expect(scopeDenied.json()).resolves.toMatchObject({ ok: false, state: 'unauthorized' });
   });
 });
+
+

@@ -9,9 +9,24 @@
 // session.idle (+ experimental.session.compacting) and tool.execute.after.
 // Bodies use the M0-verified hub contracts (docs/contracts/import.json,
 // codex-event.json).
+//
+// New: Hierarchical scopes (session_id, agent_id, user_id) + OTel spans
 import * as core from "./core.mjs";
 
 const AGENT = "opencode";
+
+// Simple OTel-like span emitter (logs structured spans for observability)
+function emitSpan(agent, name, attributes = {}) {
+  const span = {
+    timestamp: new Date().toISOString(),
+    agent,
+    name,
+    attributes: { ...attributes, service: "ray-memory-plugin" },
+  };
+  // In production, this would send to an OTel collector
+  // For now, log structured JSON for log aggregation
+  console.log(JSON.stringify({ type: "span", ...span }));
+}
 
 function makePlugin(ctx) {
   const profile = core.loadProfile();
@@ -22,6 +37,11 @@ function makePlugin(ctx) {
     typeof ctx?.worktree === 'string' ? ctx.worktree :
     process.cwd();
   const send = core.makeSend(profile, profile.agentId);
+
+  // Extract hierarchical identity from context
+  const agentId = profile.agentId ?? "opencode";
+  const userId = profile.userId ?? (typeof process !== "undefined" ? process.env.USER ?? process.env.USERNAME : "unknown");
+  const sessionId = profile.sessionId ?? `ses_${Date.now().toString(36)}`;
 
   const sessions = new Map();
   const ensure = (sessionId) => {
@@ -37,8 +57,17 @@ function makePlugin(ctx) {
   const active = (s) => !profile.killSwitch && profile.captureEnabled !== false && !s.scope.skip;
 
   const flush = async () => {
-    try { return await core.flushSpool(AGENT, profile, { deadlineMs: 8000, send }); }
-    catch (e) { core.log(AGENT, `flush failed: ${e?.message}`); return { flushed: 0, failed: 0, deferred: 0 }; }
+    const spanStart = Date.now();
+    try { 
+      const result = await core.flushSpool(AGENT, profile, { deadlineMs: 8000, send });
+      emitSpan(AGENT, "plugin.flush", { duration_ms: Date.now() - spanStart, flushed: result?.flushed ?? 0 });
+      return result;
+    }
+    catch (e) { 
+      emitSpan(AGENT, "plugin.flush", { duration_ms: Date.now() - spanStart, error: e?.message });
+      core.log(AGENT, `flush failed: ${e?.message}`); 
+      return { flushed: 0, failed: 0, deferred: 0 }; 
+    }
   };
   // Crash recovery + periodic flush (60 s, unref'd).
   void flush();
@@ -62,36 +91,75 @@ function makePlugin(ctx) {
         bank: s.scope?.bank ?? profile.bankId,
         project: s.scope?.project ?? profile.projectId,
       });
+      emitSpan(AGENT, "plugin.heartbeat", { 
+        status: active ? "active" : "inactive",
+        bank: s.scope?.bank ?? profile.bankId,
+        project: s.scope?.project ?? profile.projectId,
+      });
     } catch (e) { core.log(AGENT, `heartbeat failed: ${e?.message}`); }
   }, 30_000);
   heartbeatTimer.unref?.();
 
   async function injectOnce(s) {
-    if (s.injected || profile.recallEnabled === false || profile.killSwitch || s.scope.skip) return null;
+    const spanStart = Date.now();
+    if (s.injected || profile.recallEnabled === false || profile.killSwitch || s.scope.skip) {
+      emitSpan(AGENT, "plugin.injectOnce", { skipped: true, reason: s.injected ? "already_injected" : (profile.killSwitch ? "killswitch" : "no_scope") });
+      return null;
+    }
     const { bank, project } = scopeIds(s);
-    if (!bank || !project) { core.writeStatus(AGENT, "skipped_no_scope", { cwd: s.scope.display ?? directory }); return null; }
+    if (!bank || !project) { 
+      core.writeStatus(AGENT, "skipped_no_scope", { cwd: s.scope.display ?? directory }); 
+      emitSpan(AGENT, "plugin.injectOnce", { skipped: true, reason: "no_scope" });
+      return null; 
+    }
     const pack = await core.recallPack(profile, profile.agentId, { bank, project }, `session start ${s.scope.root ?? directory}`, {
       semantic: profile.recall?.semantic ?? false,
       maxTokens: profile.recall?.maxTokens ?? profile.recallMaxTokens,
     });
     core.log(AGENT, `injectOnce: session=${s?.scope?.display ?? directory} pack=${pack ? pack.count : 0} chars=${pack ? pack.text.length : 0} injected=${s.injected}`);
-    if (!pack) { core.writeStatus(AGENT, "recall_skipped_hub_down"); return null; }
+    if (!pack) { 
+      core.writeStatus(AGENT, "recall_skipped_hub_down"); 
+      emitSpan(AGENT, "plugin.injectOnce", { skipped: true, reason: "hub_down" });
+      return null; 
+    }
     s.injected = true;
     core.echoAdd(AGENT, pack.hash);
+    emitSpan(AGENT, "plugin.injectOnce", { 
+      pack_count: pack.count, 
+      pack_chars: pack.text.length,
+      bank,
+      project,
+      duration_ms: Date.now() - spanStart,
+    });
     return core.memoryBlock(pack);
   }
 
   function spoolTool(sessionId, tool, input, output) {
+    const spanStart = Date.now();
     const s = ensure(sessionId);
-    if (!active(s) || !tool) return;
+    if (!active(s) || !tool) {
+      emitSpan(AGENT, "plugin.spoolTool", { skipped: true, reason: !active(s) ? "inactive" : "no_tool" });
+      return;
+    }
     const { bank, project } = scopeIds(s);
-    if (!bank || !project) { core.writeStatus(AGENT, "skipped_no_scope", { cwd: s.scope.display ?? directory }); return; }
+    if (!bank || !project) { 
+      core.writeStatus(AGENT, "skipped_no_scope", { cwd: s.scope.display ?? directory }); 
+      emitSpan(AGENT, "plugin.spoolTool", { skipped: true, reason: "no_scope" });
+      return; 
+    }
     const inputText = JSON.stringify(input ?? {});
-    if (core.isSecretPath(inputText)) { core.writeStatus(AGENT, "skipped_redaction", { tool: String(tool) }); return; }
+    if (core.isSecretPath(inputText)) { 
+      core.writeStatus(AGENT, "skipped_redaction", { tool: String(tool) }); 
+      emitSpan(AGENT, "plugin.spoolTool", { skipped: true, reason: "secret_path", tool: String(tool) });
+      return; 
+    }
     const payload = core.redactValue({ tool, input, output });
     const content = JSON.stringify(payload);
     const contentHash = core.sha256(content);
-    if (core.echoHas(AGENT, contentHash)) return;
+    if (core.echoHas(AGENT, contentHash)) {
+      emitSpan(AGENT, "plugin.spoolTool", { skipped: true, reason: "echo_duplicate", tool: String(tool) });
+      return;
+    }
     const kind = String(tool).startsWith("mcp__") ? "mcp-call" : "tool-result";
     const body = {
       tenantId: profile.tenantId, bankId: bank, projectId: project,
@@ -101,6 +169,13 @@ function makePlugin(ctx) {
     };
     core.spoolAppend(AGENT, sessionId, { route: "/api/project-memory/codex-event", body, scope: s.scope }, profile);
     core.writeStatus(AGENT, "captured", { tool: String(tool) });
+    emitSpan(AGENT, "plugin.spoolTool", { 
+      tool: String(tool),
+      kind,
+      bank,
+      project,
+      duration_ms: Date.now() - spanStart,
+    });
   }
 
   const textOf = (m) => {
@@ -114,10 +189,18 @@ function makePlugin(ctx) {
   };
 
   async function capture(sessionId, msgs) {
+    const spanStart = Date.now();
     const s = ensure(sessionId);
-    if (!active(s)) return;
+    if (!active(s)) {
+      emitSpan(AGENT, "plugin.capture", { skipped: true, reason: "inactive" });
+      return;
+    }
     const { bank, project } = scopeIds(s);
-    if (!bank || !project) { core.writeStatus(AGENT, "skipped_no_scope", { cwd: s.scope.display ?? directory }); return; }
+    if (!bank || !project) { 
+      core.writeStatus(AGENT, "skipped_no_scope", { cwd: s.scope.display ?? directory }); 
+      emitSpan(AGENT, "plugin.capture", { skipped: true, reason: "no_scope" });
+      return; 
+    }
     if (!msgs) {
       try { const r = await client?.session?.messages?.({ path: { id: sessionId } }); msgs = r?.data ?? r ?? []; }
       catch (e) { core.log(AGENT, `messages fetch failed: ${e?.message}`); return; }
@@ -140,17 +223,44 @@ function makePlugin(ctx) {
     core.log(AGENT, `capture: session=${sessionId} fresh=${fresh.length} clean=${clean.length} redacted=${skipped} empty=${emptyText} echo=${seenEcho}`);
     s.capturedUpTo = msgs.length;
     if (!clean.length) return;
+    
+    // Enhanced import body with hierarchical scopes
+    const importBody = { 
+      tenantId: profile.tenantId, 
+      bankId: bank, 
+      projectId: project, 
+      platform: "opencode",
+      conversationId: sessionId, 
+      exportedAt: new Date().toISOString(),
+      sourceReference: `opencode://session/${sessionId}`, 
+      messages: clean,
+      // Hierarchical scopes for cross-session memory
+      sessionId: sessionId,
+      agentId: agentId,
+      userId: userId,
+    };
+    
     core.spoolAppend(AGENT, sessionId, {
       route: "/api/project-memory/import",
-      body: { tenantId: profile.tenantId, bankId: bank, projectId: project, platform: "opencode",
-        conversationId: sessionId, exportedAt: new Date().toISOString(),
-        sourceReference: `opencode://session/${sessionId}`, messages: clean },
+      body: importBody,
       scope: s.scope,
     }, profile);
     const result = await flush();
     const drained = (result?.flushed ?? 0) > 0;
     core.writeStatus(AGENT, drained ? (skipped ? "captured_with_redaction" : "captured") : "captured_offline",
       { messages: clean.length, skipped });
+    emitSpan(AGENT, "plugin.capture", { 
+      session_id: sessionId,
+      agent_id: agentId,
+      user_id: userId,
+      bank,
+      project,
+      fresh_count: fresh.length,
+      clean_count: clean.length,
+      redacted: skipped,
+      drained,
+      duration_ms: Date.now() - spanStart,
+    });
   }
 
   // ---------- V2 registration (directory package path) ----------
@@ -158,6 +268,7 @@ function makePlugin(ctx) {
     core.log(AGENT, `v2 setup: location=${directory} hooks=session:${typeof ctx?.session?.hook === 'function'} tool:${typeof ctx?.tool?.hook === 'function'}`);
     if (typeof ctx?.session?.hook === "function") {
       await ctx.session.hook("context", async (event) => {
+        const spanStart = Date.now();
         try {
           const sessionId = event?.sessionID ?? event?.id;
           const s = ensure(sessionId);
@@ -166,19 +277,24 @@ function makePlugin(ctx) {
           // Best-effort capture of fresh messages on each model request.
           try { if (Array.isArray(event.messages) && event.messages.length) await capture(sessionId, event.messages); } catch (e) { core.log(AGENT, e?.message); }
         } catch (e) { core.log(AGENT, e?.message); }
+        emitSpan(AGENT, "plugin.hook.context", { duration_ms: Date.now() - spanStart });
       });
       for (const name of ["compaction", "idle"]) {
         try {
           await ctx.session.hook(name, async (event) => {
+            const spanStart = Date.now();
             const sessionId = event?.sessionID ?? event?.id;
             if (sessionId) await capture(sessionId, event?.messages);
+            emitSpan(AGENT, `plugin.hook.${name}`, { duration_ms: Date.now() - spanStart });
           });
         } catch (e) { core.log(AGENT, `hook '${name}' unsupported: ${e?.message}`); }
       }
     }
     if (typeof ctx?.tool?.hook === "function") {
       await ctx.tool.hook("execute.after", async (event) => {
+        const spanStart = Date.now();
         try { spoolTool(event?.sessionID, event?.tool, event?.input, event?.result); } catch (e) { core.log(AGENT, e?.message); }
+        emitSpan(AGENT, "plugin.hook.tool_execute_after", { duration_ms: Date.now() - spanStart });
       });
     }
   }
@@ -187,29 +303,37 @@ function makePlugin(ctx) {
   function legacyHooks() {
     return {
       "experimental.chat.system.transform": async (input, output) => {
+        const spanStart = Date.now();
         try {
           const sessionId = input?.sessionID ?? input?.id;
           const s = ensure(sessionId);
           const block = await injectOnce(s);
           if (block) output.system.push({ type: "text", text: block });
         } catch (e) { core.log(AGENT, e?.message); }
+        emitSpan(AGENT, "plugin.hook.system_transform", { duration_ms: Date.now() - spanStart });
       },
       "tool.execute.after": async (input, output) => {
+        const spanStart = Date.now();
         try { spoolTool(input?.sessionID, input?.tool, input?.args, output?.output ?? output); } catch (e) { core.log(AGENT, e?.message); }
+        emitSpan(AGENT, "plugin.hook.tool_execute_after", { duration_ms: Date.now() - spanStart });
       },
       "experimental.session.compacting": async (input, output) => {
+        const spanStart = Date.now();
         try {
           const sessionId = input?.sessionID ?? input?.id;
           if (sessionId) await capture(sessionId, input?.messages ?? output?.messages);
         } catch (e) { core.log(AGENT, e?.message); }
+        emitSpan(AGENT, "plugin.hook.session_compacting", { duration_ms: Date.now() - spanStart });
       },
       event: async ({ event }) => {
+        const spanStart = Date.now();
         try {
           if (event.type === "session.idle") {
             const sessionId = event.properties?.sessionID ?? event.properties?.info?.id;
             if (sessionId) await capture(sessionId);
           }
         } catch (e) { core.log(AGENT, e?.message); }
+        emitSpan(AGENT, "plugin.hook.event", { duration_ms: Date.now() - spanStart });
       },
     };
   }

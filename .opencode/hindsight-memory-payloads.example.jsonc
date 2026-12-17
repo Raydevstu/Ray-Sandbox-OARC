@@ -1,0 +1,31 @@
+{
+  // Schema-correct MCP tool call examples for hindsight-memory (JSON-RPC tools/call params.arguments)
+  "mcp": {
+    "memory_get_capture_status": { "correlationId": "corr-capture-001" },
+    "memory_get_project_state": { "correlationId": "corr-state-001" },
+    "memory_recall": { "query": "project setup decisions", "correlationId": "corr-recall-001" },
+    "memory_trace": { "query": "project setup decisions", "correlationId": "corr-trace-001" },
+    "memory_retain": {
+      "content": "Decision: ...",
+      "source": "opencode-session",
+      "provenance": "manual",
+      "idempotencyKey": "retain-unique-key-001",
+      "correlationId": "corr-retain-001"
+    }
+  },
+
+  // Import endpoint payload example for /api/project-memory/import (used by hindsight-memory-capture.mjs)
+  "import": {
+    "tenantId": "tenant-local",
+    "bankId": "oarc-bank",
+    "projectId": "project-1",
+    "platform": "opencode",
+    "conversationId": "opencode-session-001",
+    "exportedAt": "2026-11-15T00:00:00.000Z",
+    "sourceReference": "opencode:session-001",
+    "messages": [
+      { "id": "m1", "role": "user", "content": "..." },
+      { "id": "m2", "role": "assistant", "content": "..." }
+    ]
+  }
+}

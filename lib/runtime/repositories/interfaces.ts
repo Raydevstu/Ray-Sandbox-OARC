@@ -1,4 +1,4 @@
-import type { ContextConfig, ConversationEvent, EntitySummary, EventRecord, EvidenceRecord, MemoryFactRevision, MemoryScope, OutboxRecord, Phase3DomainRecord, ProjectEvent, ProjectMemoryRecord, PromptVersion, WorkflowRun } from '../contracts';
+import type { ContextConfig, ConversationEvent, EntitySummary, EventRecord, EvidenceRecord, MemoryFactRevision, MemoryScope, HierarchicalScope, OutboxRecord, Phase3DomainRecord, ProjectEvent, ProjectMemoryRecord, PromptVersion, WorkflowRun } from '../contracts';
 import type { Checkpoint } from '../jobs/checkpoints';
 import type { JobRecord } from '../jobs/queue';
 import type { ProjectJob } from '../project-worker';
@@ -18,7 +18,7 @@ export interface CanonicalRepository {
   appendEvidence(record: EvidenceRecord): Promise<void>;
   appendRevision(record: MemoryFactRevision): Promise<void>;
   findFacts(scope: MemoryScope & Readonly<{ projectId?: string }>): Promise<readonly MemoryFactRevision[]>;
-  searchFacts(scope: MemoryScope & Readonly<{ projectId?: string }>, queryTerms: readonly string[], limit: number): Promise<readonly MemoryFactRevision[]>;
+  searchFacts(scope: MemoryScope & HierarchicalScope & Readonly<{ projectId?: string }>, queryTerms: readonly string[], limit: number): Promise<readonly MemoryFactRevision[]>;
   tombstoneFact(scope: MemoryScope, factId: string, deletedAt: string): Promise<void>;
   listEntities(scope: MemoryScope, limit: number): Promise<readonly EntitySummary[]>;
   appendEvent(record: EventRecord): Promise<void>;

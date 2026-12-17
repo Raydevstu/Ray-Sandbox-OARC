@@ -299,3 +299,4 @@ describe("Validation V1 — Track 5: Knowledge Quality Scorecard", () => {
     expect(decay).toHaveProperty("insightsDecayed");
   });
 });
+
