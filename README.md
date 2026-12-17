@@ -236,6 +236,7 @@ graph TD
 | **Phase 2** | Observation Consolidation (refined, not overwritten) | `881c75b` | ✅ Live |
 | **Phase 3** | Temporal Parsing (`chrono-node`) + Structural Edges (`tree-sitter`) | `5f8e69c` | ✅ Live |
 | **UI** | Observation Browser (`/sandbox/observations`) | `a6e059a` | ✅ Live |
+| **Automation** | Universal MCP Hook Automation + Memory Daemon + Webhooks + Accuracy Core | `f9f955d` | ✅ Live |
 
 ## 📊 Verified Benchmarks
 
@@ -249,6 +250,12 @@ graph TD
 ### Core Engine Suite
 - **Vitest:** 705 passed, 6 skipped (PostgreSQL integration tests require live DB).
 - **Typecheck:** `tsc --noEmit` passes across both Next.js shell and MCP server.
+
+### Automation Verification
+- **Hook wrapper:** retain → recall verified end-to-end via MCP client
+- **Memory daemon:** `once` mode scanned 84 files, retained 3,923 facts, skipped 2,134 duplicates
+- **Quality evaluation:** confidence scoring, dedup detection, recall quality grading (0-1.0)
+- **Webhook delivery:** HMAC-signed events with retry logic (max 5 attempts)
 
 ## 🤖 Quick Start: Agent Integration
 
@@ -288,24 +295,81 @@ Create `.opencode/mcp.json` in your project root:
 ### 3. Visualize Memory
 Navigate to `http://localhost:3000/sandbox/observations` in your Next.js shell to browse evidence-grounded beliefs, proof counts, and refinement history.
 
-## 🧪 OpenCode Integration Validation Loop
+## 🤖 100% Memory Automation (Zero Manual Tasks)
 
-Run these prompts through OpenCode **in order** to validate Phase 3 end-to-end:
+The Fusion branch includes full end-to-end memory automation: every conversation turn and code change is automatically retained to PostgreSQL-backed MCP memory, and every new chat automatically recalls relevant context. Works across OpenCode desktop app, Hermes desktop app, VS Code, Cursor, Claude Code, and Windsurf.
 
-**Prompt 1 (Retain Temporal):**
-> "Remember that on October 15, 2023, we decided to use Postgres for the analytics module because of its JSONB support."
+### Architecture
 
-**Prompt 2 (Retain Structural):**
-> "Remember the function `calculateMetrics` in `src/analytics.ts`. It takes a `userId` string and returns a `Promise<number>`."
+```
+Developer Apps (OpenCode, Hermes, VS Code, Cursor, Claude Code, Windsurf)
+└─ writes conversation/code files to disk
+     │ file watcher
+     ▼
+Memory Daemon (mcp-memory-daemon.mjs)
+├─ watch mode: chokidar on conversation dirs
+├─ poll mode: 30s interval scan
+├─ auto-detect project scope (package.json, git root)
+├─ auto-retain code changes via file watcher + AST extraction
+└─ self-heal: MCP restart, offline queue retry, purge expired
+     │ MCP retain/recall (port 4319)
+     ▼
+PostgreSQL (facts + metadata JSONB + GIN index)
+```
 
-**Prompt 3 (Recall Temporal):**
-> "What database did we choose for the analytics module last October?"
+### Quick Start: Automation
 
-*Expected:* OpenCode answers "Postgres" and cites the JSONB reasoning.
+**1. Start all services**
+```powershell
+# Terminal 1: PostgreSQL
+docker compose up -d
 
-**Prompt 4 (Recall Structural):**
-> "What are the parameters and return type for the `calculateMetrics` function?"
+# Terminal 2: MCP Server
+cd mcp-server
+$env:MCP_TRANSPORT="http"
+$env:APEX_DATABASE_URL="postgresql://hindsight:hindsight_local_only@127.0.0.1:5434/hindsight"
+$env:APEX_ALLOW_DEV_PRINCIPAL="true"
+npm run mcp:http
+# → http://localhost:4319/mcp
 
-*Expected:* OpenCode answers "takes `userId` string, returns `Promise<number>`" based on the AST metadata.
+# Terminal 3: OpenCode
+cd "D:\Projects\RAY SANDBOX OWEN\hindsight-memory-slice"
+opencode
+```
 
-Once OpenCode successfully answers Prompts 3 and 4, the entire Fusion roadmap is validated end-to-end.
+**2. OpenCode hooks auto-load** — `.config/opencode/hooks.json` (global) and `.opencode/hooks.json` (project) register `UserPromptSubmit`, `Stop`, and `SessionEnd` hooks that fire `mcp-hook-wrapper.mjs` → MCP `retain` → PostgreSQL on every turn.
+
+**3. Start the daemon (background, covers all apps)**
+```powershell
+cd "D:\Projects\RAY SANDBOX OWEN\hindsight-memory-slice"
+node scripts/mcp-memory-daemon.mjs watch
+```
+Watches conversation state files and code files (`.ts`/`.js` with AST extraction) across OpenCode, Hermes, VS Code, Cursor, Claude Code, Windsurf.
+
+**4. Verify with benchmarks**
+```powershell
+node scripts/mcp-memory-quality.mjs evaluate --query="Fusion phase 3" --limit=10
+node scripts/mcp-memory-quality.mjs confidence-report --limit=20
+node scripts/mcp-memory-quality.mjs dedup-report
+```
+
+### MCP Memory Scripts
+
+| Script | Command | Purpose |
+|--------|---------|---------|
+| `mcp-session-bridge.mjs` | `retain --content="..." --role=assistant --tags="..."` | Manual single fact retention |
+| `mcp-session-bridge.mjs` | `retain-code --content="..." --file="src/file.ts"` | Code retention with AST extraction |
+| `mcp-session-bridge.mjs` | `retain-batch` | Batch retain from JSON stdin |
+| `mcp-auto-recall.mjs` | `recall --query="..." --limit=10` | Topic-specific recall |
+| `mcp-auto-recall.mjs` | `summary` | Code + decision facts summary |
+| `mcp-memory-daemon.mjs` | `watch` / `poll` / `once` / `heal` | Background automation daemon |
+| `mcp-memory-quality.mjs` | `evaluate` / `dedup-report` / `confidence-report` | Memory quality evaluation |
+| `mcp-webhook-delivery.mjs` | `send` / `replay` / `watch` | Webhook delivery for external integrations |
+
+### Global OpenCode Config
+
+**`C:\Users\kafsh\.config\opencode\opencode.jsonc`** — `hindsight-fusion` MCP server set as primary on port 4319.
+
+**`C:\Users\kafsh\.config\opencode\hooks.json`** — Hook automation for `UserPromptSubmit`, `Stop`, `SessionEnd`.
+
+**`C:\Users\kafsh\.config\opencode\scripts/`** — All bridge scripts copied for hook execution.

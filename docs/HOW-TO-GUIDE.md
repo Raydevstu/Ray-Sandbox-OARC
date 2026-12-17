@@ -228,5 +228,85 @@ See templates in `docs/integrations/` (adapt to your installed client/version an
 - `app/sandbox/docs/page.tsx` — in-app Docs & Guides UI
 - `docs/contracts/import.json`, `docs/contracts/recall.json`, `docs/contracts/status.json` — endpoint contracts
 - `docs/superpowers/specs/2026-11-15-second-brain-full-automation-design-v2.md` — design/spec and verification evidence
+- `docs/superpowers/specs/2026-12-17-memory-automation-design.md` — 100% memory automation design (daemon, hooks, webhooks, accuracy core)
 - `docs/integrations/*` — client integration templates/examples
 - `scripts/ray-backfill.mjs`, `scripts/ray-automation-smoke.mjs` — backfill and wiring smoke checks
+
+---
+
+## 10) Memory Automation (100% Zero-Manual-Task)
+
+The Fusion branch includes full memory automation across OpenCode, Hermes, VS Code, Cursor, Claude Code, and Windsurf:
+
+### 10.1 Start the automation stack
+```powershell
+# Terminal 1: PostgreSQL
+docker compose up -d
+
+# Terminal 2: MCP Server (port 4319)
+cd mcp-server
+$env:MCP_TRANSPORT="http"
+$env:APEX_DATABASE_URL="postgresql://hindsight:hindsight_local_only@127.0.0.1:5434/hindsight"
+$env:APEX_ALLOW_DEV_PRINCIPAL="true"
+npm run mcp:http
+
+# Terminal 3: OpenCode
+cd "D:\Projects\RAY SANDBOX OWEN\hindsight-memory-slice"
+opencode
+```
+
+### 10.2 Background daemon (covers all editor apps)
+```powershell
+# Watch mode: watches conversation + code files across all editors
+node scripts/mcp-memory-daemon.mjs watch
+
+# Poll mode: 30s interval scan
+node scripts/mcp-memory-daemon.mjs poll
+
+# Once mode: single retention pass then exit
+node scripts/mcp-memory-daemon.mjs once
+
+# Heal mode: MCP health check, restart, offline queue retry
+node scripts/mcp-memory-daemon.mjs heal
+```
+
+### 10.3 Hook automation (per turn)
+OpenCode hooks fire on every `UserPromptSubmit` and `Stop` turn via `mcp-hook-wrapper.mjs` → MCP `retain` → PostgreSQL. Hook configs live at:
+- `.opencode/hooks.json` (project)
+- `C:\Users\kafsh\.config\opencode\hooks.json` (global)
+
+### 10.4 MCP memory scripts
+| Script | Command | Purpose |
+|--------|---------|---------|
+| `mcp-session-bridge.mjs` | `retain --content="..." --role=assistant --tags="..."` | Manual single fact retention |
+| `mcp-session-bridge.mjs` | `retain-code --content="..." --file="src/file.ts"` | Code retention with AST extraction |
+| `mcp-auto-recall.mjs` | `recall --query="..." --limit=10` | Topic-specific recall |
+| `mcp-auto-recall.mjs` | `summary` | Code + decision facts summary |
+| `mcp-memory-daemon.mjs` | `watch` / `poll` / `once` / `heal` | Background automation daemon |
+| `mcp-memory-quality.mjs` | `evaluate` / `dedup-report` / `confidence-report` | Memory quality evaluation |
+| `mcp-webhook-delivery.mjs` | `send` / `replay` / `watch` | Webhook delivery for external integrations |
+
+### 10.5 Webhook delivery (external integrations)
+```powershell
+# Send a single memory event to webhook
+$env:RAY_WEBHOOK_URL="https://hooks.example.com/memory-events"
+node scripts/mcp-webhook-delivery.mjs send memory.retained '{"factId":"...","text":"..."}'
+
+# Replay failed deliveries
+node scripts/mcp-webhook-delivery.mjs replay
+
+# Watch MCP events and forward to webhook
+node scripts/mcp-webhook-delivery.mjs watch
+```
+
+### 10.6 Verify automation
+```powershell
+# Check memory quality
+node scripts/mcp-memory-quality.mjs evaluate --query="Fusion phase 3" --limit=10
+
+# Check deduplication
+node scripts/mcp-memory-quality.mjs dedup-report
+
+# Check confidence distribution
+node scripts/mcp-memory-quality.mjs confidence-report --limit=20
+```

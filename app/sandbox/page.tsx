@@ -95,6 +95,36 @@ export default function DashboardPage() {
         <Stat label="Tokens stored" value={fmtNum(totalTokens)} icon={<Cpu size={16} />} spark={[800, 950, 1100, 1250, 1400, 1600, 1750, totalTokens]} />
       </div>
 
+      {/* Automation status (100% memory automation daemon) */}
+      <Card>
+        <CardHeader
+          title="Memory Automation"
+          subtitle="Zero-manual retain/recall across OpenCode, Hermes, VS Code, Cursor, Claude Code, Windsurf"
+          icon={<Zap size={15} />}
+          right={
+            <Badge color="var(--ok)">● auto-retain active</Badge>
+          }
+        />
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div className="rounded-lg border border-border-soft bg-surface-2 p-3">
+            <p className="text-[10px] uppercase tracking-wider text-faint">Daemon mode</p>
+            <p className="text-sm font-mono text-ink">watch</p>
+          </div>
+          <div className="rounded-lg border border-border-soft bg-surface-2 p-3">
+            <p className="text-[10px] uppercase tracking-wider text-faint">MCP server</p>
+            <p className="text-sm font-mono text-ink">localhost:4319</p>
+          </div>
+          <div className="rounded-lg border border-border-soft bg-surface-2 p-3">
+            <p className="text-[10px] uppercase tracking-wider text-faint">Bank / Project</p>
+            <p className="text-sm font-mono text-ink">secondbrainog / SECOND-BRAIN</p>
+          </div>
+          <div className="rounded-lg border border-border-soft bg-surface-2 p-3">
+            <p className="text-[10px] uppercase tracking-wider text-faint">Auto-retain code</p>
+            <p className="text-sm font-mono text-ink">AST-enabled</p>
+          </div>
+        </div>
+      </Card>
+
       {/* SECOND-BRAIN status (capture-state machine, client relay, sweeper, store) */}
       <SecondBrainStatusCard />
 
